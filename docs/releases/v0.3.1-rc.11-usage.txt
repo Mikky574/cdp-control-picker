@@ -1,0 +1,9 @@
+CDP 控件采集器 v0.3.1-rc.11（Windows x64，App 0.3.1）
+
+1. 完整解压 ZIP，打开 Deployment-Guide.html 或直接启动同目录的 EXE。
+2. 复用已配置的专用 Chrome 与资料目录。点击「刷新」识别当前页签，核对前面的参数个数。
+3. 在所选网页右键标注用途。操作顺序按需勾选。
+4. 点击「复制交接说明」，在本次学习入口 learning-input.json 中查看 start.url。
+5. 首次使用 ZCode 连接桥时按部署说明接入，日常可以直接点击「交给 ZCode 学习」。
+
+BUILD-INFO.json 记录源码提交和 EXE 的 SHA-256。发布页提供 URL-EXPORT-VERIFICATION.json。

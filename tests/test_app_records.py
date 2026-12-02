@@ -819,6 +819,32 @@ class HiddenTkRecordTests(unittest.TestCase):
         pending = set(self.root.tk.splitlist(self.root.tk.call('after', 'info')))
         self.assertFalse(owned & pending)
 
+    def test_unordered_annotations_can_be_sent_from_the_real_button(self):
+        picker = self.picker
+        self.assertFalse(picker.sequence_ordered.get())
+        self.assertIn('可选', picker.sequence_check.cget('text'))
+        self.assertTrue(picker.send_button.instate(('!disabled',)))
+        receipt = {'status': 'unknown', 'nativeAccepted': True, 'uiOpened': True,
+                   'sessionId': 'sess_unordered_fixture', 'transport': 'desktop-native-bridge'}
+        with patch.object(picker, '_background', side_effect=lambda action: action()), \
+             patch.object(picker, '_discovered_handoff_url', return_value=self.page), \
+             patch('zcode_handoff.inspect_handoff', return_value={'canSubmit': True}), \
+             patch('zcode_handoff.ZCodeHandoff') as sender:
+            sender.return_value.send.return_value = receipt
+            picker.send_button.invoke()
+            picker._drain()
+        sender.return_value.send.assert_called_once()
+        bundle = sender.return_value.send.call_args.args[0]
+        payload = json.loads(Path(bundle['bundlePath']).read_text(encoding='utf-8'))
+        self.assertFalse(payload['sequence']['ordered'])
+        self.assertTrue(picker.send_button.instate(('disabled',)))
+        self.assertIn('已投递', picker.send_detail.get())
+        self.assertIn('在ZCode查看', ''.join(picker.send_detail.get().split()))
+        self.assertTrue(picker.view_zcode_button.winfo_manager())
+        picker._store_record_annotation('cap-first', {'name': '新增说明', 'description': '查询当前订单'})
+        self.assertFalse(picker.sequence_ordered.get())
+        self.assertTrue(picker.send_button.instate(('!disabled',)))
+
     def test_native_send_feedback_remains_visible_and_stops_its_progress_timer(self):
         picker = self.picker
         clock = [100.0]

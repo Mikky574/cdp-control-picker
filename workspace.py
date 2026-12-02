@@ -32,20 +32,20 @@ _PROSE_HTTP_URL = re.compile(
     r"|https?://[^\s\"'<>]+")
 _PRIVATE_METADATA = {"directory", "taskpath", "capturepath", "descriptionpath", "generatedpath", "workspace", "workspacepath", "rootpath", "profilepath", "chromepath", "filepath", "sourcepath"}
 _BUNDLE_SECRET_KEYS = {"token", "sessionid", "sessiontoken", "idtoken", "csrftoken", "xsrftoken", "auth", "credential", "credentials"}
-_PUBLIC_ENTRY_QUERY_KEYS = frozenset({
-    'q', 'query', 'question', 'keyword', 'keywords', 'term', 'search', 'searchq', 'wd',
-    'searchquery', 'searchterm', 'searchtext', 'searchkeyword', 'querytext', 'prompt', 'input', 'inputtext',
-    'page', 'p', 'pageindex', 'pagenumber', 'pagesize', 'perpage', 'offset', 'start', 'limit',
-    'sort', 'sortby', 'order', 'orderby', 'direction', 'filter', 'filters', 'facet', 'category',
-    'tab', 'view', 'type', 'format', 'mode', 'lang', 'language', 'locale', 'hl', 'region',
-    'year', 'yearfrom', 'yearto', 'from', 'to', 'datefrom', 'dateto',
-    'since', 'until', 'before', 'after', 'asylo', 'asyhi',
-})
 _ENTRY_SECRET = re.compile(
     r'(?:\b(?:token|password|passwd|passphrase|cookie|authorization|auth|secret|credential|session(?:id)?|'
     r'api[-_ ]?key|signature|assertion|nonce)[\"\']?\s*[:=]|\bbearer\s+\S|'
     r'\beyJ[\w-]+\.[\w-]+\.[\w-]+\b|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{8,})', re.I)
-_ENTRY_FRAGMENT = re.compile(r'(?:!?/[\w./%-]*|[A-Za-z][\w.-]{0,79})\Z')
+_ENTRY_FIELDS = re.compile(r'(?:^|[?&#;])([^?&#;=\s]+)=([^?&#;]*)')
+_ENTRY_USERINFO = re.compile(r'(?:(?:https?):)?//[^/?#\s@]+@[^/?#\s&]+', re.I)
+_ENTRY_AUTH_CALLBACK = re.compile(r'[/_-](?:oauth2?|oidc|saml|callback)(?:[/_?#-]|$)', re.I)
+_ENTRY_CREDENTIAL_FIELDS = frozenset({
+    'token', 'accesstoken', 'refreshtoken', 'idtoken', 'authtoken', 'authorization', 'authorizationcode',
+    'oauthcode', 'oauthverifier', 'apikey', 'clientsecret', 'password', 'passwd', 'passphrase',
+    'credential', 'credentials', 'cookie', 'session', 'sessionid', 'sessiontoken', 'csrftoken',
+    'xsrftoken', 'samlresponse', 'assertion', 'signature', 'sig',
+    'xamzcredential', 'xamzsignature', 'xamzsecuritytoken', 'xgoogcredential', 'xgoogsignature',
+})
 _WORKSPACE_LOCKS = {}
 _WORKSPACE_LOCKS_LOCK = threading.Lock()
 MAX_PAGE_NOTE_BYTES = 8192
@@ -276,8 +276,8 @@ def safe_url(value):
 
 
 def restorable_page_url(value):
-    """Allow only whole, known public entry URLs. Redaction would change state."""
-    if not isinstance(value, str) or len(value) > 4000 or re.search(r'[\x00-\x20\x7f\\]', value):
+    """Keep the exact browser URL after checking for recognizable credentials."""
+    if not isinstance(value, str) or re.search(r'[\x00-\x20\x7f\\]', value):
         return None
     try:
         parsed = urlsplit(value)
@@ -286,27 +286,22 @@ def restorable_page_url(value):
             return None
         parsed.port  # Reject malformed ports before treating the address as known.
         decoded = value
-        for _ in range(4):
-            if (_ENTRY_SECRET.search(decoded) or sanitize_text(decoded, 4000) != decoded
-                    or re.search(r'[\x00-\x1f\x7f\\]', decoded)):
+        for _ in range(16):
+            if (_ENTRY_SECRET.search(decoded) or _ENTRY_USERINFO.search(decoded)
+                    or sanitize_text(decoded, len(decoded)) != decoded):
                 return None
-            next_decoded = unquote_plus(decoded, errors='strict')
+            fields = {re.sub(r'[^a-z0-9]', '', part.casefold())
+                      for key, field_value in _ENTRY_FIELDS.findall(decoded) if field_value
+                      for part in (key, key.rsplit('.', 1)[-1])}
+            oauth_code = 'code' in fields and (_ENTRY_AUTH_CALLBACK.search(decoded)
+                                               or fields & {'iss', 'sessionstate'})
+            if fields & _ENTRY_CREDENTIAL_FIELDS or oauth_code:
+                return None
+            next_decoded = unquote_plus(decoded, errors='replace')
             if decoded == next_decoded:
-                break
+                return value
             decoded = next_decoded
-        else:
-            return None
-        fragment_base, _, fragment_query = parsed.fragment.partition('?')
-        if fragment_base and '=' in fragment_base and not fragment_query:
-            fragment_base, fragment_query = '', fragment_base
-        if fragment_base and not _ENTRY_FRAGMENT.fullmatch(fragment_base):
-            return None
-        for query in (parsed.query, fragment_query):
-            if query and any(re.sub(r'[-_ ]', '', key.casefold()) not in _PUBLIC_ENTRY_QUERY_KEYS
-                             for key, _ in parse_qsl(query, keep_blank_values=True, strict_parsing=True,
-                                                     max_num_fields=40, errors='strict')):
-                return None
-        return value
+        return None
     except (ValueError, UnicodeError):
         return None
 
@@ -951,9 +946,15 @@ class Workspace:
         atomic_write(task_path, task)
         atomic_write(context_path, context)
         atomic_write(bundle_path, json.dumps(bundle, ensure_ascii=False, indent=2) + "\n")
+        start_summary = {}
+        if learning_connection:
+            start = learning_input['start']
+            start_summary['startMode'] = start['mode']
+            if start['mode'] == 'exact-url':
+                start_summary['startQueryCount'] = len(parse_qsl(urlsplit(start['url']).query, keep_blank_values=True))
         return {"bundleId": directory.name, "page": target, "captureCount": len(captures),
                 "directory": str(directory), "bundlePath": str(bundle_path), "taskPath": str(task_path),
                 "contextPath": str(context_path),
-                "generatedPath": str(generated), "sequence": sequence,
+                "generatedPath": str(generated), "sequence": sequence, **start_summary,
                 "shortTask": (light_exploration_prompt(directory / 'learning-input.json', len(captures))
                               if learning_connection else f"读取“{context_path}”，确认收到本页 {len(captures)} 个控件上下文后等待我后续要求。")}

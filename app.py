@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -230,7 +231,7 @@ class PickerApp:
         self.records_panel=ttk.Frame(body);self.records_panel.grid(row=6,column=0,sticky='ew');self.records_panel.columnconfigure(0,weight=1)
         self.record_list=CaptureList(self.records_panel,on_select=self._select_record,on_edit=self._edit_record,on_delete=self._delete_record,on_move=self._move_record,sanitizer=self._safe_text)
         self.record_list.grid(row=0,column=0,sticky='ew')
-        self.sequence_check=ttk.Checkbutton(self.records_panel,text='按此顺序操作',variable=self.sequence_ordered,command=self.save_sequence_declaration);self.sequence_check.grid(row=1,column=0,sticky='w',pady=(self._dip(7),0))
+        self.sequence_check=ttk.Checkbutton(self.records_panel,text='按此顺序操作（可选）',variable=self.sequence_ordered,command=self.save_sequence_declaration);self.sequence_check.grid(row=1,column=0,sticky='w',pady=(self._dip(7),0))
         self.send_panel=ttk.Frame(body,padding=(0,self._dip(6)));self.send_panel.grid(row=7,column=0,sticky='ew',pady=(self._dip(5),0));self.send_panel.columnconfigure(0,weight=1)
         send_header=ttk.Frame(self.send_panel);send_header.grid(row=0,column=0,sticky='ew')
         self.send_title_label=ttk.Label(send_header,textvariable=self.send_title,font=(self.ui_font.actual('family'),9,'bold'),foreground='#175bd7');self.send_title_label.pack(side='left')
@@ -384,6 +385,15 @@ class PickerApp:
         target=self._current_handoff_target()
         return target.get('id') if target else None
 
+    def _page_list_label(self,index,page):
+        url=page.get('url','')
+        query=urlsplit(url).query
+        params=sum(bool(field) for field in query.split('&'))
+        state=f'{params} 参数 · ' if params else ''
+        title=self._safe_text(page.get('title') or '未命名网页',32)
+        host=urlsplit(safe_url(url)).hostname or '本地页面'
+        return f'{index+1}. {state}{title} · {host}'
+
     @staticmethod
     def _handoff_snapshot(records):
         return [_bundle_capture(record,record['captureId'],page_identity(record.get('page'))) for record in records]
@@ -393,7 +403,10 @@ class PickerApp:
         view=self._send_state().view()
         self.send_title.set(view['title'])
         self.send_title_label.configure(foreground='#087b6b' if view['phase'] in {'registered','duplicate','native-completed'} else '#b42318' if view['phase'] in {'failed','native-failed'} else '#9b6a00' if view['phase'] in {'unknown','index_failed'} else '#175bd7')
-        self.send_detail.set(_two_line_summary(view['message'],self.ui_font,self.palette_width-self._dip(24)))
+        message=view['message']
+        if not view['active'] and view['phase'] in {'unknown','native-processing'} and SendFeedback._native_accepted(view['result']):
+            message='已投递，结果待确认。点「在 ZCode 查看」。'
+        self.send_detail.set(_two_line_summary(message,self.ui_font,self.palette_width-self._dip(24)))
         finished=view.get('completedAt') or ''
         self.send_time.set(f'{view["elapsed"]} 秒' if view['active'] else finished[11:19])
         if view['active']:
@@ -479,20 +492,35 @@ class PickerApp:
             if kind=='error':
                 self._log('未完成：'+value);self.status.set(self._safe_text(value,130).replace('\n',' '))
             elif kind in ('pages','pages-result'):
+                active_id=None
                 if kind=='pages-result':
                     if value.get('endpoint')!=self.endpoint.get().strip():continue
                     self._pages_endpoint=value['endpoint']
+                    active_id=value.get('activeTargetId')
                     value=value['pages']
                 previous=self._refresh_selected_id
                 self.pages=value
-                labels=[f'{i+1}. {self._safe_text(p.get("title") or "未命名网页",32)} · {urlsplit(safe_url(p.get("url",""))).hostname or "本地页面"}' for i,p in enumerate(value)]
+                labels=[self._page_list_label(i,p) for i,p in enumerate(value)]
                 self.page_combo.configure(values=labels)
                 retained=next((i for i,p in enumerate(value) if previous and p.get('id')==previous),None)
+                active=next((i for i,p in enumerate(value) if active_id and p.get('id')==active_id),None)
+                connected_target=self.current_target if self.client and self.client.connected else None
+                if active is not None and connected_target and connected_target.get('id')!=active_id:
+                    if retained is not None:self.page_combo.current(retained)
+                    if self.sending or self.exporting or self.editor_window or self.connecting or self._page_stop_pending:
+                        self.status.set('请先完成本页操作，再刷新切换到浏览器中的当前页签。')
+                    else:self.disconnect(select_after=active_id)
+                    continue
+                if active is not None:retained=active
                 if retained is not None:self.page_combo.current(retained)
                 elif len(value)==1:self.page_combo.current(0)
                 else:self.page_choice.set('请选择目标网页' if value else '请先在 Chrome 中打开网站')
+                if connected_target:
+                    refreshed=next((p for p in value if p.get('id')==connected_target.get('id')),None)
+                    if refreshed and refreshed.get('url')!=connected_target.get('url'):
+                        self._on_main_page_navigation(refreshed['url'])
                 self._update_saved_status()
-                self.status.set('已保留所选网页。' if retained is not None else '点击“开启采集”，然后在网页右键标注。' if len(value)==1 else f'找到 {len(value)} 个网页，请选页后开启采集。' if value else '请在 Chrome 打开网站后刷新。')
+                self.status.set('已选中浏览器中的当前页签。' if active is not None else '已保留所选网页。' if retained is not None else '点击“开启采集”，然后在网页右键标注。' if len(value)==1 else f'找到 {len(value)} 个网页，请选页后开启采集。' if value else '请在 Chrome 打开网站后刷新。')
                 if getattr(self,'_browser_notice',None):
                     self.status.set(self._browser_notice);self._browser_notice=None
                 self._log(f'刷新发现 {len(value)} 个普通网页；没有自动连接。')
@@ -560,7 +588,12 @@ class PickerApp:
                     self.status.set(f'已合并 {value["captureCount"]} 个控件，但复制失败。请重试复制或在记录目录打开任务。')
                     self._log('任务已导出，剪贴板复制失败：'+str(error))
                 else:
-                    self.status.set(f'已合并 {value["captureCount"]} 个控件，交接说明已复制。请贴入 ZCode 对话。')
+                    if value.get('startMode')=='exact-url':
+                        detail=f'起始地址完整保留，含 {value["startQueryCount"]} 个查询参数。'
+                    elif value.get('startMode')=='live-tab-only':
+                        detail='起始地址请从当前页签读取，交接时保留该页签。'
+                    else:detail='请贴入 ZCode 对话。'
+                    self.status.set(f'已合并 {value["captureCount"]} 个控件，交接说明已复制。'+detail)
                 self._log(f'已导出本页任务：{value["bundleId"]}，{value["captureCount"]} 个已标注控件。')
             elif kind=='page-export-finished':
                 if self.sending and self._send_state().active:
@@ -598,7 +631,12 @@ class PickerApp:
                 self._send_state().fail(error.get('message') or '发送没有返回确认。',uncertain=error.get('uncertain') is True)
                 self._log('发送未完成：'+str(error.get('message','')))
             elif kind=='disconnected':
-                if value is None or value==self.connection_generation:self._reset_connection()
+                generation,select_after=value if isinstance(value,tuple) else (value,None)
+                if generation is None or generation==self.connection_generation:
+                    selected=next((i for i,p in enumerate(self.pages) if select_after and p.get('id')==select_after),None)
+                    if selected is not None:self.page_combo.current(selected)
+                    self._reset_connection()
+                    if selected is not None:self.status.set('已切换到浏览器中的当前页签，可重新开启采集。')
             elif kind=='cdp':
                 generation,event=value
                 if generation==self.connection_generation:self._handle_cdp(event)
@@ -1611,7 +1649,11 @@ class PickerApp:
             frame = params.get('frame') or {}
             if not frame.get('parentId') and self.current_target:
                 self._main_frame_id=frame.get('id')
-                self._on_main_page_navigation(frame.get('url'))
+                url=frame.get('url')
+                fragment=frame.get('urlFragment')
+                if url and '#' not in url and isinstance(fragment,str) and fragment.startswith('#'):
+                    url+=fragment
+                self._on_main_page_navigation(url)
         elif method == 'Page.navigatedWithinDocument':
             main_frame=getattr(self,'_main_frame_id',None)
             if main_frame and params.get('frameId')==main_frame:
@@ -1659,11 +1701,35 @@ class PickerApp:
             try:
                 client = CDPClient(endpoint)
                 pages = [page for page in client.list_pages() if urlsplit(page.get('url', '')).scheme in {'http', 'https', 'file'}]
-                self.events.put(('pages-result', {'endpoint':endpoint,'pages':pages}))
+                active_id=self._active_refresh_target(endpoint,pages) if len(pages)>1 else None
+                self.events.put(('pages-result', {'endpoint':endpoint,'pages':pages,'activeTargetId':active_id}))
             except Exception as error:
                 raise RuntimeError('尚未找到可连接的浏览器。可先点击“启动专用 Chrome”；若已启动，请检查 CDP 地址。') from error
             finally:self.events.put(('pages-refresh-finished',endpoint))
         self._background(refresh)
+
+    @staticmethod
+    def _active_refresh_target(endpoint,pages):
+        def read_visibility(page):
+            client=CDPClient(endpoint)
+            client.http_timeout=1.5
+            try:
+                client.connect(page)
+                response=client.call('Runtime.evaluate',{'expression':'[document.visibilityState, document.hasFocus()]',
+                                                         'returnByValue':True},timeout=1.5)
+                value=response.get('result',{}).get('value')
+                return tuple(value) if isinstance(value,list) and len(value)==2 else None
+            except (CDPError,ValueError):
+                return None
+            finally:client.close()
+
+        with ThreadPoolExecutor(max_workers=min(6,len(pages))) as pool:
+            states=list(pool.map(read_visibility,pages))
+        focused=[page['id'] for page,state in zip(pages,states) if state==('visible',True)]
+        if len(focused)==1:return focused[0]
+        visible=[page['id'] for page,state in zip(pages,states) if state and state[0]=='visible']
+        if not focused and None not in states and len(visible)==1:return visible[0]
+        return None
 
 
     def choose_chrome(self):
@@ -1767,7 +1833,7 @@ class PickerApp:
             return True
 
 
-    def disconnect(self):
+    def disconnect(self, *, select_after=None):
         with self._save_lock:
             if self._pending_saves:
                 self.status.set(SAVE_WAIT_MESSAGE)
@@ -1780,7 +1846,7 @@ class PickerApp:
         self._controls()
         def disconnect():
             if self._disconnect_now(expected=(client,generation)):
-                self.events.put(('disconnected', generation))
+                self.events.put(('disconnected', (generation,select_after) if select_after else generation))
         self._background(disconnect)
 
 

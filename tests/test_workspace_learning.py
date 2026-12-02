@@ -6,10 +6,10 @@ import re
 import sys
 import tempfile
 import unittest
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from workspace import Workspace, WorkspaceError, page_identity, learning_task_intent
+from workspace import Workspace, WorkspaceError, page_identity, learning_task_intent, restorable_page_url
 
 
 class WorkspaceLearningTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class WorkspaceLearningTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('# Local fixture instructions\n', encoding='utf-8')
         self.workspace = Workspace(self.root, skill_path=self.page_skill)
-        self.url = 'https://example.test/orders?privateRecord=QUERY_SENTINEL#details'
+        self.url = 'https://example.test/orders?access_token=QUERY_SENTINEL#details'
         self.records = []
         for capture_id, label in (('cap-input', '编号输入'), ('cap-search', '查询按钮')):
             self.records.append(self.workspace.save_capture({
@@ -65,7 +65,7 @@ class WorkspaceLearningTests(unittest.TestCase):
         for path in Path(bundle['directory']).rglob('*'):
             if path.is_file():
                 self.assertNotIn('QUERY_SENTINEL', path.read_text(encoding='utf-8'))
-                self.assertNotIn('privateRecord=', path.read_text(encoding='utf-8'))
+                self.assertNotIn('access_token=', path.read_text(encoding='utf-8'))
         self.assertEqual(payload['runtime'], {'command': self.runtime,
                                              'requestFlag': '--cdp-task', 'outputFlag': '--output',
                                              'pageRecovery': 'ensure-page',
@@ -94,8 +94,8 @@ class WorkspaceLearningTests(unittest.TestCase):
         for path in (full.with_name('context.md'), full.with_name('task.md')):
             self.assertNotIn('QUESTION', path.read_text(encoding='utf-8'))
 
-    def test_mixed_public_and_unknown_or_secret_query_is_not_partially_preserved(self):
-        for extension in ('site_opaque=PRIVATE_SENTINEL', 'X-Amz-Credential=PRIVATE_SENTINEL',
+    def test_mixed_public_and_secret_query_is_not_partially_preserved(self):
+        for extension in ('X-Amz-Credential=PRIVATE_SENTINEL',
                           'auth.session_id=PRIVATE_SENTINEL', 'client_secret=PRIVATE_SENTINEL'):
             with self.subTest(kind=extension.split('=', 1)[0]):
                 self.url = 'https://example.test/orders?q=RECOVERY_QUESTION&tab=results&' + extension + '#list'
@@ -110,6 +110,67 @@ class WorkspaceLearningTests(unittest.TestCase):
                     self.assertNotIn('PRIVATE_SENTINEL', saved)
                     self.assertNotIn('RECOVERY_QUESTION', saved)
 
+    def test_nested_citation_popup_keeps_the_exact_live_url(self):
+        citation = '/search?' + urlencode({'q': 'info:PUBLIC_DEMO_ID:catalog.example.test/',
+                                             'output': 'cite', 'scirp': '0', 'hl': 'zh-CN'})
+        fragment = urlencode({'d': 'gs_cit', 't': '1796208161522', 'u': citation})
+        base = 'https://catalog.example.test/search?as_ylo=2026&q=demo+paper&hl=zh-CN&as_sdt=0,5'
+        self.url = base + '#' + fragment
+        self.workspace.save_capture({'page': {'url': self.url}, 'control': {'tagName': 'button'},
+                                     'annotation': {'description': '显示公开引用'}}, capture_id='cap-cite')
+        exported = self.export(capture_ids=['cap-cite'])
+        self.assertEqual(exported['startMode'], 'exact-url')
+        self.assertEqual(exported['startQueryCount'], 4)
+        full = Path(exported['bundlePath'])
+        entry = json.loads(full.with_name('learning-input.json').read_text(encoding='utf-8'))
+        self.assertEqual(entry['start'], {'mode': 'exact-url', 'url': self.url})
+        self.assertEqual(restorable_page_url(base + '&btnG='), base + '&btnG=')
+        external = urlencode({'d': 'gs_cit', 't': '1796208161522', 'u': 'https://example.test' + citation})
+        signed = urlencode({'d': 'gs_cit', 't': '1796208161522', 'u': citation + '&token=PRIVATE_SENTINEL'})
+        for address in (base.replace('0,5', 'OPAQUE'), self.url.replace('catalog.example.test/search', 'example.test/search', 1),
+                        base + '#' + external):
+            with self.subTest(url=address):
+                self.assertEqual(restorable_page_url(address), address)
+        self.assertIsNone(restorable_page_url(base + '#' + signed))
+
+    def test_wiki_search_preserves_all_nine_fields_order_and_encoding_in_handoff(self):
+        wiki = 'https://wiki.example.test'
+        return_address = wiki + '/#/search?value=earlier%2Bterm&searchType=all'
+        pairs = [('value', '演示词 + 原样'), ('searchType', 'all'), ('currentSearchType', 'article'),
+                 ('hasCategory', 'true'), ('hasSpace', 'false'), ('hasArticle', 'true'),
+                 ('hasTopic', '0'), ('hasTopicArticlePermission', '1'), ('backUrl', return_address)]
+        self.url = wiki + '/search?' + urlencode(pairs) + '#results'
+        self.workspace.save_capture({'page': {'url': self.url}, 'control': {'tagName': 'button'},
+                                     'annotation': {'description': '查询演示关键词'}}, capture_id='cap-wiki')
+        exported = self.export(capture_ids=['cap-wiki'])
+        self.assertEqual(exported['startMode'], 'exact-url')
+        self.assertEqual(exported['startQueryCount'], 9)
+        bundle = Path(exported['bundlePath'])
+        full = json.loads(bundle.read_text(encoding='utf-8'))
+        start = json.loads(bundle.with_name('learning-input.json').read_text(encoding='utf-8'))['start']
+        self.assertEqual(start, {'mode': 'exact-url', 'url': self.url})
+        self.assertEqual(parse_qsl(urlsplit(start['url']).query, keep_blank_values=True), pairs)
+        self.assertEqual(full['connection']['recovery'], {
+            'mode': 'exact-url', 'url': self.url,
+            'urlSha256': hashlib.sha256(self.url.encode('utf-8')).hexdigest()})
+
+    def test_return_address_preserves_public_locations_and_rejects_nested_credentials(self):
+        prefix = 'https://wiki.example.test/search?value=demo&searchType=all&backUrl='
+        for destination in ('', '/search?value=original&currentSearchType=all#results',
+                            'https://example.test/search?q=demo', '//example.test/search?q=demo'):
+            with self.subTest(destination=destination):
+                url = prefix + urlencode({'return': destination}).split('=', 1)[1]
+                self.assertEqual(restorable_page_url(url), url)
+        for destination in ('https://user:pass@wiki.example.test/search?q=demo', '/oauth/callback?code=OPAQUE',
+                            '/search?X-Goog-Signature=PRIVATE_SENTINEL',
+                            '/search?q=credential%3DPRIVATE_SENTINEL'):
+            with self.subTest(destination=destination):
+                url = prefix + urlencode({'return': destination}).split('=', 1)[1]
+                self.assertIsNone(restorable_page_url(url))
+        arbitrary = ('https://example.test/orders?site_opaque=Unfamiliar%FF&article_id=abc&'
+                     'code=42&state=open&flag&blank=&repeat=a&repeat=b#/ui/view:result?extra=0')
+        self.assertEqual(restorable_page_url(arbitrary), arbitrary)
+
     def test_recovery_never_persists_nested_credentials_in_public_question_values(self):
         self.url = 'https://example.test/orders?q=token%253DPRIVATE_SENTINEL'
         full = Path(self.export()['bundlePath'])
@@ -119,6 +180,15 @@ class WorkspaceLearningTests(unittest.TestCase):
         compact = full.with_name('learning-input.json').read_text(encoding='utf-8')
         self.assertEqual(json.loads(compact)['start'], {'mode': 'live-tab-only', 'origin': 'https://example.test'})
         self.assertNotIn('PRIVATE_SENTINEL', compact)
+
+    def test_public_detail_url_keeps_identifier_and_search_origin(self):
+        self.url='https://example.test/orders?article_id=42&source=search&q=test+paper#details'
+        exported=self.export()
+        entry=Path(exported['bundlePath']).with_name('learning-input.json')
+        self.assertEqual(json.loads(entry.read_text(encoding='utf-8'))['start'],
+                         {'mode':'exact-url','url':self.url})
+        opaque = self.url.replace('article_id=42','article_id=OPAQUE')
+        self.assertEqual(restorable_page_url(opaque), opaque)
 
     def test_file_page_live_tab_only_does_not_assign_a_web_origin(self):
         self.url = 'file:///C:/Fixture/catalog.html'

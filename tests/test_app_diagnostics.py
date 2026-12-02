@@ -1220,6 +1220,39 @@ class AppDiagnosticsTests(unittest.TestCase):
         self.assertEqual(payload['connection']['endpoint'], picker.endpoint.get())
         self.assertEqual(payload['connection']['targetId'], picker.pages[0]['id'])
 
+    def test_refresh_follows_the_confirmed_browser_tab_after_opening_details(self):
+        picker, _ = self.prepared_sender()
+        original=picker.pages[0]
+        detail={'id':'new-detail','url':'https://example.test/detail?id=42&source=search','title':'订单详情'}
+        picker.events.put(('pages-result',{'endpoint':picker.endpoint.get(),'pages':[original,detail],
+                                           'activeTargetId':detail['id']}))
+        picker._drain()
+        self.assertEqual(picker._current_handoff_target(),detail)
+        self.assertIn('当前页签',picker.status.value)
+
+    def test_refresh_does_not_guess_between_multiple_visible_browser_windows(self):
+        pages=[{'id':'search'},{'id':'details'}]
+        visibility={'search':['visible',False],'details':['visible',False]}
+
+        class PageProbe:
+            def __init__(self, _endpoint):pass
+            def connect(self,page):self.target_id=page['id']
+            def call(self,*_args,**_kwargs):
+                return {'result':{'value':visibility[self.target_id]}}
+            def close(self):pass
+
+        with patch.object(app,'CDPClient',PageProbe):
+            self.assertIsNone(app.PickerApp._active_refresh_target('http://127.0.0.1:9222',pages))
+            visibility['search']=['hidden',False]
+            self.assertEqual(app.PickerApp._active_refresh_target('http://127.0.0.1:9222',pages),'details')
+
+    def test_same_title_tabs_show_query_counts_but_not_values_in_the_page_list(self):
+        first={'title':'同名结果','url':'https://example.test/results?q=PRIVATE_VALUE&year=2026'}
+        second={'title':'同名结果','url':'https://example.test/results?q=PRIVATE_VALUE&year=2025&start=10'}
+        picker=self.fake_app()
+        self.assertEqual(picker._page_list_label(0,first),'1. 2 参数 · 同名结果 · example.test')
+        self.assertEqual(picker._page_list_label(1,second),'2. 3 参数 · 同名结果 · example.test')
+
     def test_disconnected_copy_and_send_export_the_selected_tabs_latest_complete_url(self):
         latest = ('https://example.test/orders?q=%E5%AD%A6&sort=date&view=grid&language=zh-CN'
                   '&year_from=2024&page_size=20&tab=results&filter=space+%2B&filter=%E6%A0%87#results')

@@ -2,9 +2,9 @@
 
 在自己已登录的 Chrome 里标注控件用途，交给 ZCode 在选中的页签做原生 CDP 探索。悬停时显示右键命中框，Alt+滚轮或 Alt+↑/↓ 选择内外层。控件每项一行，详情点“编辑”；发送状态持续保留。
 
-**当前候选为 v0.3.1-rc.10，App 内版本为 0.3.1。** 包含命中预览、原生 CDP 轻量探索、完整起始地址和独立服务交付流程。[更新说明](docs/releases/v0.3.1-rc.10.md)
+**当前候选为 v0.3.1-rc.11，App 内版本为 0.3.1。** 保留浏览器原始起始地址，刷新时跟随可确认的当前页签。[更新说明](docs/releases/v0.3.1-rc.11.md)
 
-下载 [v0.3.1-rc.10 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.10)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)，历史可用资产见 [所有发布](https://github.com/Mikky574/cdp-control-picker/releases)。
+下载 [v0.3.1-rc.11 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.11)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)，历史可用资产见 [所有发布](https://github.com/Mikky574/cdp-control-picker/releases)。
 
 ## 第一次怎样接入
 

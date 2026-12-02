@@ -288,7 +288,7 @@ class TaskTests(unittest.TestCase):
     def test_ensure_reopens_full_question_and_fragment_but_still_requires_control_inspection(self):
         url = ('https://example.test/orders?q=REPLAY_QUESTION%20words&view=grid&sort=date&year_from=2020&'
                'language=zh-CN&page_size=20&tab=results&q=space+and%2Bplus&filter=%E6%A0%87%E7%AD%BE'
-               '#/results?question=another')
+               '&novelField=opaque#/results?question=another')
         digest = self.result_recovery(url)
         result = self.execute()
         self.assertEqual(result['status'], 'completed', result)
@@ -331,7 +331,7 @@ class TaskTests(unittest.TestCase):
                     'https://example.test/orders?q=%7B%22token%22%3A%22PRIVATE_SENTINEL%22%7D',
                     'https://example.test/orders?question=ordinary&access_token=PRIVATE_SENTINEL',
                     'https://example.test/orders#access_token=PRIVATE_SENTINEL',
-                    'https://example.test/orders?unknown_field=PRIVATE_SENTINEL'):
+                    'https://example.test/orders?oauth_code=PRIVATE_SENTINEL'):
             with self.subTest(url=url):
                 self.result_recovery(url)
                 self.assertEqual(self.execute()['error']['code'], 'invalid-page-recovery')
