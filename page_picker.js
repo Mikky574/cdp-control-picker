@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   if (window !== window.top) return;
-  const VERSION = '1.0.3';
+  const VERSION = '1.1.5';
   if (window.__cdpControlPicker && window.__cdpControlPicker.state) {
     try {
       if (window.__cdpControlPicker.state().version === VERSION) {
@@ -26,6 +26,9 @@
   let ui = null;
   let selected = null;
   let highlighted = null;
+  let hovered = null;
+  let pointer = null;
+  let pendingPick = null;
   let message = '';
   let toastTimer = null;
   let highlightTimer = null;
@@ -78,13 +81,13 @@
     const fieldName = element.getAttribute('name') || '';
     return type === 'password' || type === 'hidden' || /(?:current-password|new-password|one-time-code)/.test(autocomplete) || /(?:password|passwd|secret|credential|access[_-]?token)/i.test(fieldName);
   }
-  function labelHint(element) {
-    const explicit = compact(element.getAttribute('aria-label'));
+  function labelHint(element, limit = 160) {
+    const explicit = compact(element.getAttribute('aria-label'), limit);
     if (explicit) return explicit;
     const ids = (element.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean).slice(0, 4);
-    const labelled = compact(ids.map(id => safeText(document.getElementById(id))).filter(Boolean).join(' '));
+    const labelled = compact(ids.map(id => safeText(document.getElementById(id))).filter(Boolean).join(' '), limit);
     if (labelled) return labelled;
-    if (element.labels && element.labels.length) return compact([...element.labels].slice(0, 3).map(safeText).join(' '));
+    if (element.labels && element.labels.length) return compact([...element.labels].slice(0, 3).map(safeText).join(' '), limit);
     return '';
   }
   function domRole(element) {
@@ -110,6 +113,13 @@
     try { return [...document.querySelectorAll(selector)].filter(element => element !== host).length; }
     catch (_) { return 0; }
   }
+  function linkName(element) {
+    return labelHint(element, 250) || compact(element.textContent, 250) || compact(element.getAttribute('title'), 250);
+  }
+  function namedLinks(scope, name) {
+    return [...document.querySelectorAll(scope)].filter(element => element !== host &&
+      element.matches('a[href]') && domRole(element) === 'link' && linkName(element) === name);
+  }
   function selectorCandidates(element) {
     const tag = element.tagName.toLowerCase();
     const bases = [];
@@ -122,6 +132,8 @@
     }
     addBase(tag, 10, 'tag-only');
     const scoped = [];
+    const named = [];
+    const name = tag === 'a' && domRole(element) === 'link' ? linkName(element) : '';
     let ancestor = element.parentElement;
     for (let depth = 0; ancestor && depth < 7; depth++, ancestor = ancestor.parentElement) {
       if (ancestor === document.body || ancestor === document.documentElement) break;
@@ -135,6 +147,14 @@
         if (value && value.length <= 160) scopes.push({ value: `${ancestor.tagName.toLowerCase()}${attrSelector(name, value)}`, business: false });
       }
       for (const scope of scopes) {
+        if (name) {
+          const selector = `${scope.value} a[href]`;
+          const matches = namedLinks(selector, name);
+          if (matches.length === 1 && matches[0] === element) {
+            named.push({ strategy: 'role', role: 'link', name, scope: selector, matchCount: 1,
+              _priority: (scope.business ? 185 : 109) - depth });
+          }
+        }
         for (const base of bases) scoped.push({ value: `${scope.value} ${base.value}`, priority: base.priority + (scope.business ? 100 : 25) - depth, reason: scope.business ? 'business-scope' : 'region-scope' });
       }
     }
@@ -142,8 +162,9 @@
     for (const candidate of [...scoped, ...bases]) {
       if (!deduped.has(candidate.value)) deduped.set(candidate.value, { strategy: 'css', value: candidate.value, matchCount: localCount(candidate.value), reason: candidate.reason, _priority: candidate.priority });
     }
-    return [...deduped.values()]
-      .sort((a, b) => Number(b.matchCount === 1) - Number(a.matchCount === 1) || b._priority - a._priority || a.value.length - b.value.length)
+    return [...deduped.values(), ...new Map(named.map(candidate => [candidate.scope, candidate])).values()]
+      .sort((a, b) => Number(b.matchCount === 1) - Number(a.matchCount === 1) || b._priority - a._priority ||
+        (a.value || a.scope).length - (b.value || b.scope).length)
       .slice(0, 12).map(({ _priority, ...candidate }) => candidate);
   }
   function ancestorEvidence(element) {
@@ -185,23 +206,61 @@
     host.id = '__cdp_control_picker_root__';
     host.setAttribute('data-cdp-picker-ui', 'true');
     shadow = host.attachShadow({ mode: 'closed' });
-    shadow.innerHTML = `<style>
+    const css = `
       :host{all:initial!important;position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:2147483647!important;pointer-events:none!important;font-family:"Microsoft YaHei","Segoe UI",sans-serif!important;color:#142139!important;font-size:14px!important;line-height:1.55!important}
       *{box-sizing:border-box} [hidden]{display:none!important} button,input,textarea,select{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #317be8;outline-offset:2px}
       .banner{position:fixed;top:12px;left:12px;max-width:calc(100vw - 24px);padding:8px 9px 8px 11px;background:#142139;color:#fff;border-radius:9px;box-shadow:0 4px 24px #14213922;pointer-events:auto;display:flex;align-items:center;gap:7px;font-size:13px}.banner small{display:block;font-size:11px;color:#c7d8f0}.banner button{background:#fff;color:#142139;border:0;border-radius:5px;padding:5px 8px;white-space:nowrap}.banner .grip{cursor:grab;touch-action:none;user-select:none;padding-right:4px}.banner .grip[data-dragging]{cursor:grabbing}.banner .dismiss{background:transparent;color:#fff;font-size:18px;line-height:1;padding:6px}
-      .outline{position:fixed;border:3px solid #0b7c70;background:#0b7c7010;box-shadow:0 0 0 1px #fff;pointer-events:none;border-radius:3px}
+      .visuals{all:initial;position:fixed;inset:0;margin:0;padding:0;width:100vw;height:100vh;max-width:none;max-height:none;border:0;background:transparent;overflow:visible;pointer-events:none;font:13px/1.5 "Microsoft YaHei","Segoe UI",sans-serif;color:#fff}.visuals::backdrop{background:transparent;pointer-events:none}
+      .outline{position:fixed;border:3px solid #0b7c70;background:#0b7c7018;box-shadow:0 0 0 1px #fff;pointer-events:none;border-radius:3px}
+      .target-label{position:fixed;max-width:min(460px,calc(100vw - 16px));padding:7px 10px;background:#075c54;color:#fff;border:1px solid #fff;border-radius:6px;box-shadow:0 3px 14px #14213933;pointer-events:none;overflow-wrap:anywhere}.target-label strong{display:block;font-size:13px}.target-label small{display:block;font-size:11px;color:#d8fff7}
       .panel{position:fixed;inset:auto;margin:0;color:inherit;width:390px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;padding:18px;background:#fff;border:1px solid #d2ddea;border-radius:12px;box-shadow:0 12px 44px #14213933;pointer-events:auto}.panel::backdrop{background:transparent}.panel h2{font-size:17px;margin:0 0 4px}.preview{font-size:12px;color:#5a6b83;overflow-wrap:anywhere;margin:0 0 13px}.panel label{font-size:13px;display:block;margin:11px 0 4px;font-weight:600}.panel input,.panel textarea,.panel select{display:block;width:100%;border:1px solid #bdcce0;border-radius:6px;background:#fff;color:#142139;padding:8px 10px;font-size:14px;min-height:38px}.panel textarea{resize:vertical;min-height:68px}.hint{font-size:12px;color:#5a6b83;margin-top:8px}.error{color:#b42318;font-size:13px;margin-top:9px}.actions{display:flex;justify-content:flex-end;gap:9px;margin-top:15px}.actions button{border:1px solid #c7d4e6;border-radius:6px;background:#fff;color:#142139;padding:7px 15px;min-height:36px}.actions button.primary{background:#175bd7;color:#fff;border-color:#175bd7}.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 28px);padding:11px 16px;background:#142139;color:#fff;border-radius:8px;box-shadow:0 4px 24px #14213933;pointer-events:none;overflow-wrap:anywhere;font-size:13px}
       @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}} @media print{:host{display:none!important}}
-    </style><div class="outline" hidden aria-hidden="true"></div>
-    <div class="banner" hidden><div class="grip" title="拖动提示"><strong>控件采集模式</strong><small>在控件上右键标注</small></div><button type="button" data-ui="stop">停止</button><button type="button" class="dismiss" data-ui="dismiss" aria-label="隐藏提示，继续采集" title="隐藏提示，继续采集">×</button></div>
-    <dialog class="panel" aria-label="记录控件用途"><h2>记录这个控件</h2><p class="preview"></p><form novalidate>
-      <label for="picker-name">控件名称</label><input id="picker-name" name="name" maxlength="120" autocomplete="off">
-      <label for="picker-description">这个位置是做什么的？ <span aria-hidden="true">*</span></label><textarea id="picker-description" name="description" maxlength="1500" required autofocus placeholder="例如：打开当前记录的只读详情"></textarea>
-      <label for="picker-result">预期结果</label><input id="picker-result" name="result" maxlength="500" autocomplete="off" placeholder="例如：详情中显示相同的记录编号">
-      <p class="hint"></p><div class="error" role="alert" hidden></div><div class="actions"><button type="button" data-ui="cancel">取消</button><button class="primary" type="submit">保存控件卡</button></div>
-    </form></dialog><div class="toast" role="status" aria-live="polite" hidden></div>`;
+    `;
+    // Build nodes directly: pages enforcing Trusted Types reject HTML strings.
+    // A constructed sheet also keeps this isolated UI styled under style-src CSP.
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      shadow.adoptedStyleSheets = [sheet];
+    } catch (_) {
+      const style = document.createElement('style');
+      style.textContent = css;
+      shadow.append(style);
+    }
+    const node = (tag, attributes = {}, ...children) => {
+      const element = document.createElement(tag);
+      for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+      element.append(...children);
+      return element;
+    };
+    shadow.append(
+      node('div', { class: 'visuals', popover: 'manual', 'aria-hidden': 'true' },
+        node('div', { class: 'outline', hidden: '' }),
+        node('div', { class: 'target-label', hidden: '' }, node('strong'),
+          node('small', {}, 'Alt+滚轮↑ 选外层，↓ 选内层；也可用 Alt+↑ / ↓'))),
+      node('div', { class: 'banner', hidden: '' },
+        node('div', { class: 'grip', title: '拖动提示' }, node('strong', {}, '控件采集模式'),
+          node('small', {}, '绿框就是右键目标 · Alt+滚轮选内外层')),
+        node('button', { type: 'button', 'data-ui': 'dismiss', 'aria-label': '隐藏提示，继续采集', title: '隐藏提示，继续采集' }, '隐藏'),
+        node('button', { type: 'button', class: 'dismiss', 'data-ui': 'stop', 'aria-label': '停止采集', title: '停止采集，恢复网页右键' }, '×')),
+      node('dialog', { class: 'panel', 'aria-label': '记录控件用途' },
+        node('h2', {}, '记录这个控件'), node('p', { class: 'preview' }),
+        node('form', { novalidate: '' },
+          node('label', { for: 'picker-name' }, '控件名称'),
+          node('input', { id: 'picker-name', name: 'name', maxlength: '120', autocomplete: 'off' }),
+          node('label', { for: 'picker-description' }, '这个位置是做什么的？ ', node('span', { 'aria-hidden': 'true' }, '*')),
+          node('textarea', { id: 'picker-description', name: 'description', maxlength: '1500', required: '', autofocus: '', placeholder: '例如：打开当前记录的只读详情' }),
+          node('label', { for: 'picker-result' }, '预期结果'),
+          node('input', { id: 'picker-result', name: 'result', maxlength: '500', autocomplete: 'off', placeholder: '例如：详情中显示相同的记录编号' }),
+          node('p', { class: 'hint' }), node('div', { class: 'error', role: 'alert', hidden: '' }),
+          node('div', { class: 'actions' },
+            node('button', { type: 'button', 'data-ui': 'cancel' }, '取消'),
+            node('button', { class: 'primary', type: 'submit' }, '保存控件卡')))),
+      node('div', { class: 'toast', role: 'status', 'aria-live': 'polite', hidden: '' })
+    );
     const find = selector => shadow.querySelector(selector);
-    ui = { outline: find('.outline'), banner: find('.banner'), panel: find('.panel'), preview: find('.preview'), form: find('form'), name: find('#picker-name'), description: find('#picker-description'), result: find('#picker-result'), hint: find('.hint'), error: find('.error'), toast: find('.toast') };
+    ui = { visuals: find('.visuals'), outline: find('.outline'), targetLabel: find('.target-label'), targetTitle: find('.target-label strong'), banner: find('.banner'), panel: find('.panel'), preview: find('.preview'), form: find('form'), name: find('#picker-name'), description: find('#picker-description'), result: find('#picker-result'), hint: find('.hint'), error: find('.error'), toast: find('.toast') };
+    if (typeof ui.visuals.showPopover !== 'function') ui.visuals.removeAttribute('popover');
     const grip = find('.grip');
     let drag = null;
     grip.addEventListener('pointerdown', event => {
@@ -222,7 +281,7 @@
       bannerDismissed = true;
       ui.banner.hidden = true;
     });
-    find('[data-ui="stop"]').addEventListener('click', disable);
+    find('[data-ui="stop"]').addEventListener('click', stopFromBanner);
     find('[data-ui="cancel"]').addEventListener('click', closeForm);
     ui.panel.addEventListener('cancel', event => { event.preventDefault(); closeForm(); });
     ui.form.addEventListener('submit', saveForm);
@@ -258,10 +317,31 @@
     toastTimer = setTimeout(() => { if (ui) ui.toast.hidden = true; }, duration);
   }
   function paint(element) {
-    if (!ui || !element || !element.isConnected) { if (ui) ui.outline.hidden = true; return; }
+    if (!ui) return;
+    if (!element || !element.isConnected) {
+      ui.outline.hidden = true;
+      ui.targetLabel.hidden = true;
+      if (ui.visuals.hasAttribute('popover') && ui.visuals.matches(':popover-open')) ui.visuals.hidePopover();
+      return;
+    }
     const rect = element.getBoundingClientRect();
     ui.outline.hidden = rect.width <= 0 || rect.height <= 0 || rect.bottom < 0 || rect.right < 0 || rect.top > innerHeight || rect.left > innerWidth;
     Object.assign(ui.outline.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+    ui.targetLabel.hidden = ui.outline.hidden || Boolean(selected) || hovered?.element !== element;
+    if (!ui.outline.hidden && ui.visuals.hasAttribute('popover') && !ui.visuals.matches(':popover-open')) {
+      // Native top layer also covers controls inside a site's open modal dialog.
+      ui.visuals.showPopover();
+    }
+    if (!ui.targetLabel.hidden) {
+      const id = element.id ? `#${compact(element.id, 60)}` : '';
+      const role = domRole(element);
+      ui.targetTitle.textContent = `右键采集：${element.tagName.toLowerCase()}${id}${role ? ` [${role}]` : ''} · 第 ${hovered.index + 1}/${hovered.chain.length} 层`;
+      const label = ui.targetLabel.getBoundingClientRect();
+      const left = Math.max(8, Math.min(rect.left, innerWidth - label.width - 8));
+      let top = rect.top - label.height - 7;
+      if (top < 8) top = Math.min(innerHeight - label.height - 8, rect.bottom + 7);
+      Object.assign(ui.targetLabel.style, { left: `${left}px`, top: `${Math.max(8, top)}px` });
+    }
   }
   function positionPanel() {
     if (!selected || !ui?.panel.open) return;
@@ -282,13 +362,20 @@
   function updatePosition() {
     if (updatePending) return;
     updatePending = true;
-    requestAnimationFrame(() => { updatePending = false; paint(selected ? selected.element : highlighted); positionPanel(); });
+    requestAnimationFrame(() => {
+      updatePending = false;
+      if (!selected && pointer) updateHover(document.elementFromPoint(pointer.x, pointer.y));
+      paint(selected ? selected.element : hovered?.element || highlighted);
+      positionPanel();
+    });
   }
   function closeForm() {
+    pendingPick = null;
     selected = null;
     highlighted = null;
+    hovered = null;
     if (!ui) return;
-    ui.outline.hidden = true;
+    paint(null);
     if (ui.panel.open) ui.panel.close();
   }
   function showForm(element, clicked) {
@@ -299,7 +386,16 @@
     selected = { element, clicked, elementSummary, candidates, elementToken: remember(element) };
     highlighted = element;
     ui.preview.textContent = `${elementSummary.tagName} · ${elementSummary.labelHint || elementSummary.text || '无可用名称；请补充用途'}`;
-    ui.name.value = compact(elementSummary.labelHint || elementSummary.text || elementSummary.tagName, 120);
+    const label = elementSummary.labelHint || elementSummary.text;
+    const role = elementSummary.role;
+    const form = element.closest('form');
+    const kind = role === 'button' ? '按钮' : ['textbox', 'searchbox'].includes(role) ? '输入框' : '';
+    const hasOtherKind = label && kind && form && [...form.querySelectorAll('button,input,textarea')].some(other => {
+      const otherRole = domRole(other);
+      return other !== element && (kind === '按钮' ? ['textbox', 'searchbox'].includes(otherRole) : otherRole === 'button')
+        && (labelHint(other) || safeText(other)) === label;
+    });
+    ui.name.value = compact(hasOtherKind ? `${label}（${kind}）` : label || elementSummary.tagName, 120);
     ui.description.value = '';
     ui.result.value = '';
     ui.error.hidden = true;
@@ -337,7 +433,7 @@
         ancestors: ancestorEvidence(element),
         closestActionableAncestor: element.matches(ACTIONABLE) ? summary(element) : null,
         clickedTagName: selected.clicked.tagName.toLowerCase(),
-        usedActionableAncestor: selected.clicked !== element,
+        usedActionableAncestor: selected.clicked !== element && element.matches(ACTIONABLE),
         bounds: bounds(element)
       },
       annotation: { name: compact(ui.name.value, 120) || selected.elementSummary.tagName, description: description.slice(0, 1500), expectedResult: ui.result.value.trim().slice(0, 500) },
@@ -351,15 +447,76 @@
       notify('控件卡已发送到桌面，等待保存确认。');
     } catch (_) { ui.error.textContent = '发送失败，内容仍保留。请检查控制面板后重试。'; ui.error.hidden = false; }
   }
+  function ordinaryElement(element) {
+    return element instanceof Element && element !== host && !host?.contains(element) &&
+      element.getRootNode() === document && !element.shadowRoot && !element.tagName.includes('-') &&
+      !element.closest('iframe,frame,canvas,object,embed');
+  }
+  function updateHover(clicked) {
+    if (!ordinaryElement(clicked)) { hovered = null; return; }
+    if (hovered?.clicked === clicked && hovered.element.isConnected &&
+        hovered.chain.every((element, index) => !index || hovered.chain[index - 1].parentElement === element)) return;
+    const chain = [];
+    for (let element = clicked; ordinaryElement(element) && element !== document.body && element !== document.documentElement; element = element.parentElement) {
+      chain.push(element);
+    }
+    if (!chain.length) { hovered = null; return; }
+    const actionable = chain.findIndex(element => element.matches(ACTIONABLE));
+    const index = Math.max(0, actionable);
+    hovered = {clicked, chain, index, element: chain[index]};
+  }
+  function onPointerMove(event) {
+    if (!enabled || selected || event.buttons) return;
+    clearTimeout(highlightTimer);
+    highlighted = null;
+    if (ownEvent(event)) { hovered = null; pointer = null; paint(null); return; }
+    pointer = {x: event.clientX, y: event.clientY};
+    const path = event.composedPath();
+    const clicked = path.find(item => item instanceof Element);
+    if (path.some(item => item instanceof ShadowRoot)) hovered = null;
+    else updateHover(clicked);
+    paint(hovered?.element);
+  }
+  function clearHover() {
+    pointer = null;
+    hovered = null;
+    if (!selected) paint(null);
+  }
+  function changeLayer(direction, event) {
+    if (!enabled || selected || !hovered || !hovered.element.isConnected) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    hovered.index = Math.max(0, Math.min(hovered.chain.length - 1, hovered.index + direction));
+    hovered.element = hovered.chain[hovered.index];
+    paint(hovered.element);
+  }
+  function onWheel(event) {
+    if (event.altKey && event.deltaY && !ownEvent(event)) changeLayer(event.deltaY < 0 ? 1 : -1, event);
+  }
   function blockRightMouse(event) {
     if (!enabled || ownEvent(event) || event.button !== 2) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    // Keep the original target before page right-button handlers can redraw it.
+    // Open after release so the modal does not interrupt the mouse gesture itself.
+    if (!selected && event.type === 'pointerdown') {
+      pendingPick = null;
+      pickEvent(event, true);
+    } else if (!selected && event.type === 'mousedown' && !pendingPick) {
+      pickEvent(event, true);
+    }
+    if (!selected && (event.type === 'pointerup' || event.type === 'mouseup')) {
+      // Finish dispatching the release before a modal changes the hit target.
+      setTimeout(() => { if (enabled && !selected) commitPick(); }, 0);
+    }
   }
-  function onContextMenu(event) {
-    if (!enabled || ownEvent(event)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
+  function commitPick() {
+    if (!pendingPick) return;
+    const {element, clicked} = pendingPick;
+    pendingPick = null;
+    if (element.isConnected) showForm(element, clicked);
+  }
+  function pickEvent(event, defer = false) {
     const path = event.composedPath();
     const clicked = path.find(item => item instanceof Element);
     if (!clicked) return;
@@ -367,12 +524,25 @@
       notify('此目标涉及 Shadow DOM / Web 组件边界，首版请改选普通主页面控件。'); return;
     }
     if (clicked.closest('iframe,frame,canvas,object,embed')) { notify('首版暂不采集 iframe、canvas 或嵌入内容内部的控件。'); return; }
-    const element = clicked.closest(ACTIONABLE) || clicked;
+    updateHover(clicked);
+    const element = hovered?.element;
+    if (!element) return;
     if (isSensitive(element)) { closeForm(); notify('不采集密码、验证码或凭据输入控件，也不会读取输入值。'); return; }
-    showForm(element, clicked);
+    pendingPick = {element, clicked};
+    if (!defer) commitPick();
+  }
+  function onContextMenu(event) {
+    if (!enabled || ownEvent(event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!selected && !pendingPick) pickEvent(event);
   }
   function onKeyDown(event) {
-    if (enabled && event.key === 'Escape' && !event.isComposing && ui?.panel.open) {
+    if (enabled && !selected && event.altKey && !event.isComposing && !ownEvent(event) && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      changeLayer(event.key === 'ArrowUp' ? 1 : -1, event);
+      return;
+    }
+    if (enabled && event.key === 'Escape' && !event.isComposing && (pendingPick || ui?.panel.open)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       closeForm();
@@ -387,16 +557,22 @@
     enabled = true;
     bannerDismissed = false;
     for (const name of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'auxclick']) listen(window, name, blockRightMouse, { capture: true, passive: false });
+    listen(window, 'pointermove', onPointerMove, {capture: true, passive: true});
+    listen(window, 'wheel', onWheel, {capture: true, passive: false});
+    listen(document, 'pointerleave', clearHover, {passive: true});
+    listen(window, 'blur', clearHover);
     listen(window, 'contextmenu', onContextMenu, { capture: true, passive: false });
     listen(window, 'keydown', onKeyDown, true);
     listen(window, 'scroll', updatePosition, { capture: true, passive: true });
     listen(window, 'resize', resizeUI, { passive: true });
     createUI();
-    message = '采集已开启。右键选控件，不会自动执行控件动作。';
+    message = '采集已开启。绿框显示右键目标；Alt+滚轮或 Alt+上下键切换内外层。';
     return state();
   }
   function disable() {
     enabled = false;
+    pointer = null;
+    pendingPick = null;
     closeForm();
     for (const remove of listeners.splice(0)) remove();
     if (readyPending) { document.removeEventListener('DOMContentLoaded', onReady); readyPending = false; }
@@ -407,6 +583,22 @@
     message = '采集已关闭，已移除本工具的浮层和监听。';
     return state();
   }
+  function stopFromBanner() {
+    if (!enabled) return state();
+    const ticket = window.__CDP_PICKER_STOP_TICKET__;
+    window.__CDP_PICKER_AUTO_ENABLE__ = false;
+    const stopped = disable();
+    try {
+      if (typeof window.__cdpControlPickerStopped === 'function') {
+        const sent = window.__cdpControlPickerStopped(JSON.stringify({
+          schemaVersion: 1, reason: 'user-stop', source: 'banner', ticket
+        }));
+        // Desktop acknowledgement can be asynchronous; local stop always wins.
+        if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+      }
+    } catch (_) { /* Preserve local stop if the desktop bridge is unavailable. */ }
+    return stopped;
+  }
   function highlight(card) {
     const identity = card && card.page;
     if (identity && (identity.origin && identity.origin !== location.origin || identity.path && identity.path !== location.pathname)) return { ok: false, reason: 'wrong-page', message: '当前页面与卡片的 origin/path 不一致。' };
@@ -414,11 +606,15 @@
     const candidates = control.selectors || control.locatorCandidates || card && card.selectorCandidates || [];
     let bestCount = 0;
     for (const candidate of candidates) {
-      if (typeof candidate !== 'string' && candidate.strategy && candidate.strategy !== 'css') continue;
+      const named = candidate?.strategy === 'role' && candidate.role === 'link' && candidate.scope && candidate.name;
+      if (typeof candidate !== 'string' && candidate.strategy && candidate.strategy !== 'css' && !named) continue;
       const value = typeof candidate === 'string' ? candidate : candidate.value || candidate.selector;
-      if (!value || typeof value !== 'string') continue;
+      if (!named && typeof value !== 'string') continue;
       let matches;
-      try { matches = [...document.querySelectorAll(value)].filter(element => element !== host && !isSensitive(element)); } catch (_) { continue; }
+      try {
+        matches = (named ? namedLinks(candidate.scope, candidate.name) : [...document.querySelectorAll(value)])
+          .filter(element => element !== host && !isSensitive(element));
+      } catch (_) { continue; }
       bestCount = Math.max(bestCount, matches.length);
       if (matches.length !== 1) continue;
       const element = matches[0];
@@ -431,12 +627,13 @@
       highlighted = element;
       paint(element);
       highlightTimer = setTimeout(() => { if (!selected && ui) { ui.outline.hidden = true; highlighted = null; if (!enabled) { host.remove(); host = null; shadow = null; ui = null; } } }, 5000);
-      return { ok: true, matchCount: 1, selector: value, bounds: bounds(element), validation: 'highlight-only-not-business-validation' };
+      return { ok: true, matchCount: 1, ...(named ? { locator: candidate } : { selector: value }),
+        bounds: bounds(element), validation: 'highlight-only-not-business-validation' };
     }
     return { ok: false, matchCount: bestCount, reason: bestCount > 1 ? 'multiple-matches' : 'no-unique-visible-match', message: '未找到符合类型的唯一可见控件；未选择 first/nth。' };
   }
   function state() {
-    return { version: VERSION, enabled, bannerVisible: Boolean(ui && !ui.banner.hidden), formOpen: Boolean(selected && ui?.panel.open), support: 'ordinary-main-frame-only', limitations: ['iframe', 'shadow-dom', 'canvas', 'earlier-page-right-mouse-listeners'], message };
+    return { version: VERSION, enabled, bannerVisible: Boolean(ui && !ui.banner.hidden), formOpen: Boolean(selected && ui?.panel.open), hoverTarget: hovered ? {tagName: hovered.element.tagName.toLowerCase(), id: hovered.element.id || '', layer: hovered.index + 1, layerCount: hovered.chain.length} : null, support: 'ordinary-main-frame-only', limitations: ['iframe', 'shadow-dom', 'canvas', 'earlier-page-window-mouse-listeners'], message };
   }
   const api = { enable, disable, highlight, state };
   Object.defineProperty(api, '_resolveElement', { value: resolveElement, enumerable: false });

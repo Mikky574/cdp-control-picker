@@ -7,7 +7,7 @@
 | 项目 | 约定 |
 |---|---|
 | CDP | 本包connection.endpoint是浏览器端点，不是桌面桥或业务URL |
-| Chrome | 固定专用profile，由本人登录，复用指定页签 |
+| Chrome | `chromeProfileDir` 单独保存固定专用数据根，由本人登录，复用指定页签；与程序、资料目录分开 |
 | 资料目录 | 保存captures、.capture-kit、page-bundles及包内learning、.handoffs、.logs |
 | ZCode学习项目 | 扩展health给出的稳定native workspace，由原生owner维护 |
 | 目录对齐 | 可以“使用 ZCode 学习空间”，也可把资料放Documents；不同则prompt绝对引用context，不能把资料目录当native cwd |
@@ -15,6 +15,8 @@
 | 身份 | 原生SID关联本次operation；handoff编号和Chrome targetId不能替代它 |
 
 推荐固定学习项目与资料目录集中管理。切换资料目录不搬旧资料，移动程序不迁移原生项目/聊天库；迁移必须核对实际身份，不复制数据库试错。设置保存在%LOCALAPPDATA%/CDP-Control-Picker/settings.json，只含路径和modelSelection{providerId,modelId}或null；“保存并完成”后沿用，不含Key/token。当前--workspace优先已存目录，再保留已有旧目录，最后使用Documents/CDP-Picker-Learning；可创建新目录但不搬旧资料。默认“跟随后端当前模型”，显式选择从真实目录刷新；部署JSON模板仍不是程序自动配置。
+
+Chrome资料目录在「设置 → 学习工作区」单独查看、选择并保存。已保存 `chromeProfileDir` 优先，其次保留当前启动位置已有的旧专用目录，最后用 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`；不自动搬旧profile，不强制 `Default` 子profile。已有端点仍按实际浏览器核对，不能用设置路径推定已复用实例的身份。日常Edge和专用Chrome不共享登录；固定目录也不保证解除Google风控。详见[Chrome与CDP](../../cdp-picker-deploy/references/chrome-cdp.md)。
 
 ## 人的操作
 

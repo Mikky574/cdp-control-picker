@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 
-from workspace import atomic_write, page_identity, safe_url, sanitize_text
+from workspace import WorkspaceError, atomic_write, page_identity, page_note_for_bundle, safe_url, sanitize_text
 from cdp_client import validate_endpoint
 from zcode_runner import resolve_command
 from desktop_bridge import DesktopBridge, DesktopBridgeError, normalize_model_selection
@@ -196,6 +196,14 @@ class _HandoffFiles:
         # legacy identity unchanged when that field is absent.
         if 'sequence' in payload:
             identity['sequence'] = payload['sequence']
+        if 'pageNote' in payload:
+            try:
+                note = page_note_for_bundle(payload['pageNote'])
+            except WorkspaceError as error:
+                raise HandoffError('页面说明格式无效，请重新导出。') from error
+            if not note or note != payload['pageNote']:
+                raise HandoffError('页面说明格式无效，请重新导出。')
+            identity['pageNote'] = note
         intent = 'context-only'
         if 'taskIntent' in payload:
             task_intent = payload['taskIntent']
@@ -206,6 +214,8 @@ class _HandoffFiles:
                 raise HandoffError('页面任务意图或约定版本无效，请重新导出。')
             if 'actionPolicy' in task_intent and task_intent['actionPolicy'] != 'infer-from-purpose':
                 raise HandoffError('页面动作策略无效，请重新导出；未降级为旧策略。')
+            if 'learningPlan' in task_intent and task_intent['learningPlan'] != 'frontend-then-backend-v1':
+                raise HandoffError('页面学习流程无效，请重新导出；未降级为旧流程。')
             intent = task_intent['mode']
             connection = payload.get('connection')
             if intent == 'learn-and-verify' and (

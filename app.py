@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from cdp_client import CDPClient
-from workspace import Workspace, atomic_write, page_identity, safe_url, sanitize_text, _bundle_capture
+from workspace import Workspace, atomic_write, page_identity, page_note_for_bundle, safe_url, sanitize_text, _bundle_capture, learning_task_intent, MAX_PAGE_NOTE_BYTES
 from browser_launcher import DEFAULT_CDP_ENDPOINT, launch_or_reuse, optional_chrome_directory
 from capture_list import CaptureList, _two_line_summary
 from send_feedback import SendFeedback
@@ -33,6 +33,9 @@ SCRIPT = RESOURCE_DIR / 'page_picker.js'
 ICON = RESOURCE_DIR / 'assets' / 'app-icon.ico'
 VERSION = '0.3.1'
 BINDING = '__cdpControlPickerSave'
+STOP_BINDING = '__cdpControlPickerStopped'
+DISABLE_PICKER = ('window.__CDP_PICKER_AUTO_ENABLE__ = false; window.__CDP_PICKER_STOP_TICKET__ = null; '
+                  'window.__cdpControlPicker && window.__cdpControlPicker.disable()')
 SAVE_WAIT_MESSAGE = '正在保存标注，完成后再发送。'
 
 
@@ -72,6 +75,10 @@ class PickerApp:
             self._settings_warning=str(error)
             self._settings_load_failed=True
         selected_workspace=PickerSettings.choose_workspace(workspace_path,saved.get('workspaceDir'),default_workspace())
+        selected_profile=PickerSettings.choose_chrome_profile(saved.get('chromeProfileDir'),default_workspace().parent/'CDP-Chrome-Profile')
+        self._browser_settings_baseline=None if self._settings_load_failed else PickerSettings.browser_values(saved)
+        self._browser_settings_pending=None
+        self._endpoint_override=endpoint
         if workspace_path is None and not saved.get('workspaceDir') and not default_workspace().is_dir():
             try:selected_workspace.mkdir(parents=True,exist_ok=True)
             except OSError:self._settings_warning='推荐学习目录暂不可用，请在设置中选择可写目录。'
@@ -82,6 +89,10 @@ class PickerApp:
         self.current_identity=None
         self.capture_enabled=False
         self.init_script_id=None
+        self._capture_mode_lock=threading.Lock()
+        self._capture_stop_ticket=None
+        self._page_stop_pending=False
+        self._page_stop_ready=None
         self.records={}
         self.closed=False
         self.closing=False
@@ -128,6 +139,8 @@ class PickerApp:
         self.workspace_path.trace_add('write',lambda *_:setattr(self,'workspace_value',self.workspace_path.get()))
         self.page_choice=tk.StringVar(value='先刷新，再选择目标网页')
         self.chrome_path=tk.StringVar(value=saved.get('chromeExe',''))
+        self.chrome_profile_path=tk.StringVar(value=str(selected_profile))
+        self._browser_settings_original=self._browser_form_values()
         self.zcode_path=tk.StringVar(value=saved.get('zcodeCli') or str(default_zcode_path()))
         self.desktop_bridge_path=tk.StringVar(value=saved.get('desktopBridgeFile',''))
         self.desktop_status=tk.StringVar(value='尚未连接 ZCode 桌面；CLI 检测不代表桌面已接入。')
@@ -200,9 +213,19 @@ class PickerApp:
         self.disconnect_button=ttk.Button(actions,text='关闭',width=4,style='Quiet.TButton',command=self.disconnect,state='disabled');self.disconnect_button.grid(row=0,column=1,padx=(self._dip(5),0))
         self.capture_button=self.connect_button
         self.status_label=tk.Label(body,textvariable=self.status,bg='#f5f7fa',fg='#6b7a90',font=self.ui_font,wraplength=self.palette_width-self._dip(24),justify='left',anchor='w');self.status_label.grid(row=4,column=0,sticky='ew',pady=(self._dip(6),0))
-        records_header=ttk.Frame(body);records_header.grid(row=5,column=0,sticky='ew',pady=(self._dip(9),self._dip(5)))
-        ttk.Label(records_header,textvariable=self.records_heading,font=(self.ui_font.actual('family'),9,'bold')).pack(side='left')
-        self.records_toggle=ttk.Button(records_header,text='收起',width=4,style='Quiet.TButton',command=self.toggle_records);self.records_toggle.pack(side='right')
+        records_header=ttk.Frame(body);records_header.grid(row=5,column=0,sticky='ew',pady=(self._dip(9),self._dip(5)));records_header.columnconfigure(0,weight=1)
+        self.records_heading_label=ttk.Label(records_header,textvariable=self.records_heading,font=(self.ui_font.actual('family'),9,'bold'),width=1,anchor='w');self.records_heading_label.grid(row=0,column=0,sticky='ew')
+        self.records_add_button=ttk.Button(records_header,text='+',width=2,style='Quiet.TButton',command=self.show_records_add_menu);self.records_add_button.grid(row=0,column=1)
+        self.records_remove_button=ttk.Button(records_header,text='−',width=2,style='Quiet.TButton',command=self.show_records_remove_menu);self.records_remove_button.grid(row=0,column=2)
+        self.records_toggle=ttk.Button(records_header,text='收起',width=4,style='Quiet.TButton',command=self.toggle_records);self.records_toggle.grid(row=0,column=3)
+        self.records_add_menu=tk.Menu(r,tearoff=False)
+        self.records_add_menu.add_command(label='添加/编辑页面说明',command=self.edit_page_note)
+        self.records_add_menu.add_command(label='到网页采集控件',command=self.collect_page_controls)
+        self.records_remove_menu=tk.Menu(r,tearoff=False)
+        self.records_remove_menu.add_command(label='移除选中控件',command=self.delete_selected_record)
+        self.records_remove_menu.add_command(label='清空本页控件',command=self.clear_page_controls)
+        self.records_remove_menu.add_separator()
+        self.records_remove_menu.add_command(label='移除页面说明',command=self.remove_page_note)
         self.records_panel=ttk.Frame(body);self.records_panel.grid(row=6,column=0,sticky='ew');self.records_panel.columnconfigure(0,weight=1)
         self.record_list=CaptureList(self.records_panel,on_select=self._select_record,on_edit=self._edit_record,on_delete=self._delete_record,on_move=self._move_record,sanitizer=self._safe_text)
         self.record_list.grid(row=0,column=0,sticky='ew')
@@ -337,7 +360,7 @@ class PickerApp:
         except ValueError:return None
         identity={'workspace':getattr(self,'workspace_value',''),'page':page,
                   'transport':'desktop-native-bridge','desktopDiscoveryPath':self._bridge_discovery(),
-                  'taskIntent':{'mode':'learn-and-verify','contractVersion':1,'actionPolicy':'infer-from-purpose'},
+                  'taskIntent':learning_task_intent(),
                   'endpoint':self.endpoint.get() if hasattr(self,'endpoint') else None,
                   'targetId':self._current_handoff_target_id(),
                   'initialUrlSha256':hashlib.sha256(target['url'].encode('utf-8')).hexdigest(),
@@ -345,6 +368,8 @@ class PickerApp:
                   'ordered':bool(self.sequence_ordered.get()),
                   'captures':[{'captureId':record['captureId'],'control':record.get('control'),
                                'annotation':record.get('annotation')} for record in records]}
+        page_note=page_note_for_bundle(getattr(self,'_page_note',''))
+        if page_note:identity['pageNote']=page_note
         return hashlib.sha256(json.dumps(identity,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest()
 
     def _current_handoff_target(self):
@@ -425,9 +450,11 @@ class PickerApp:
         saving=bool(self._pending_save_count())
         editing=bool(getattr(self,'editor_window',None))
         feedback=self._send_state().view()
-        self.connect_button.configure(state='disabled' if self.connecting or self.closing or self.capture_enabled or saving else 'normal',text='采集中 · 请在网页右键' if self.capture_enabled else '连接并开启采集')
+        stopping=getattr(self,'_page_stop_pending',False)
+        capture_text='正在停止采集…' if stopping else '采集中 · 请在网页右键' if self.capture_enabled else '连接并开启采集'
+        self.connect_button.configure(state='disabled' if self.connecting or self.closing or self.capture_enabled or saving or stopping else 'normal',text=capture_text)
         self.disconnect_button.configure(state='normal' if connected and not self.connecting and not self.closing and not saving else 'disabled')
-        self.page_combo.configure(state='disabled' if connected or self.connecting or editing or self.sending or self.exporting else 'readonly')
+        self.page_combo.configure(state='disabled' if connected or self.connecting or editing or self.sending or self.exporting or saving or stopping else 'readonly')
         button_text='交给 ZCode 学习' if feedback['buttonText']=='发给 ZCode' else feedback['buttonText']
         self.send_button.configure(state='disabled' if self.sending or self.exporting or self.closing or saving or editing or getattr(self,'_model_catalog_active',False) or getattr(self,'_desktop_connection_active',False) or getattr(self,'_bridge_install_active',False) or feedback['blocked'] else 'normal',text='正在保存标注…' if saving else button_text)
         self.export_button.configure(state='disabled' if self.exporting or self.sending or self.closing or saving or editing else 'normal')
@@ -450,7 +477,10 @@ class PickerApp:
             except queue.Empty:break
             if kind=='error':
                 self._log('未完成：'+value);self.status.set(self._safe_text(value,130).replace('\n',' '))
-            elif kind=='pages':
+            elif kind in ('pages','pages-result'):
+                if kind=='pages-result':
+                    if value.get('endpoint')!=self.endpoint.get().strip():continue
+                    value=value['pages']
                 previous=self._refresh_selected_id
                 self.pages=value
                 labels=[f'{i+1}. {self._safe_text(p.get("title") or "未命名网页",32)} · {urlsplit(safe_url(p.get("url",""))).hostname or "本地页面"}' for i,p in enumerate(value)]
@@ -472,9 +502,14 @@ class PickerApp:
             elif kind=='browser-started':
                 if value.get('endpoint'):self.endpoint.set(value['endpoint'])
                 self._browser_notice=value.get('message') or ('已复用 Chrome；核对账号后刷新选页。' if value.get('status')=='reused' else 'Chrome 已启动；登录网站后刷新选页。')
+                if value.get('status')=='reused':
+                    self._browser_notice+=' 已复用当前端点；实际资料目录与登录账号尚未核对。'
                 self.status.set(self._browser_notice)
                 self._log('浏览器入口可用；网站登录由用户完成。');self.refresh_pages()
-            elif kind=='browser-launch-finished':self.launch_button.configure(state='normal')
+            elif kind=='browser-launch-finished':
+                self._browser_launch_active=False;self.launch_button.configure(state='normal')
+            elif kind=='pages-refresh-finished':
+                if value==getattr(self,'_page_refresh_endpoint',None):self._page_refresh_active=False
             elif kind=='backend-probe-result':self._show_backend_probe_result(value)
             elif kind=='model-catalog-result':self._show_model_catalog(value)
             elif kind=='desktop-connection-result':self._show_desktop_connection(value)
@@ -485,15 +520,23 @@ class PickerApp:
                 if value.get('requestId')==getattr(self,'_open_session_request',None):
                     self._open_session_active=False;self.status.set(self._safe_text(value.get('message') or '原对话打开结果未确认。',260))
             elif kind=='capture-mode':
-                self.capture_enabled=bool(value)
-                self.capture_status.set('采集已开启' if value else '采集已关闭')
-                self.status.set('采集已开启 · 切到所选网页，右键填写用途。' if value else '采集已关闭，普通右键已恢复。')
+                generation,enabled=value
+                if generation!=self.connection_generation:continue
+                self.capture_enabled=enabled
+                self.capture_status.set('采集已开启' if enabled else '采集已关闭')
+                if not getattr(self,'_page_stop_pending',False):
+                    self.status.set('采集已开启 · 切到所选网页，右键填写用途。' if enabled else '采集已关闭，普通右键已恢复。')
                 self._log(self.capture_status.get()+'；未切换浏览器标签页。')
+            elif kind=='page-stop-finished':
+                client,generation=value
+                if generation==self.connection_generation and client is self.client:
+                    self._page_stop_ready=(client,generation)
+                    self._finish_page_stop_if_ready()
             elif kind=='saved':
                 self.records[value['captureId']]=value
                 name=self._safe_text(value.get('annotation',{}).get('name') or value['captureId'],26)
                 self._update_saved_status(value['captureId']);self.status.set('已保存 · '+name);self._log('已保存控件：'+name)
-            elif kind=='save-finished':pass
+            elif kind=='save-finished':self._finish_page_stop_if_ready()
             elif kind=='page-current-url':
                 generation,url=value
                 if generation==self.connection_generation and self.current_target:
@@ -542,7 +585,8 @@ class PickerApp:
                 error=value if isinstance(value,dict) else {'message':str(value),'uncertain':True}
                 self._send_state().fail(error.get('message') or '发送没有返回确认。',uncertain=error.get('uncertain') is True)
                 self._log('发送未完成：'+str(error.get('message','')))
-            elif kind=='disconnected':self._reset_connection()
+            elif kind=='disconnected':
+                if value is None or value==self.connection_generation:self._reset_connection()
             elif kind=='cdp':
                 generation,event=value
                 if generation==self.connection_generation:self._handle_cdp(event)
@@ -556,6 +600,8 @@ class PickerApp:
         self.root.after(100,self._drain)
 
     def refresh_pages(self):
+        if not self._reload_browser_settings():return
+        if getattr(self,'_page_refresh_active',False):return
         index=self.page_combo.current()
         self._refresh_selected_id=self.pages[index].get('id') if 0<=index<len(self.pages) else None
         if self.current_target and self.client and self.client.connected:self._refresh_selected_id=self.current_target.get('id')
@@ -563,9 +609,10 @@ class PickerApp:
         self._refresh_pages_backend()
 
     def connect_and_capture(self):
-        if self.connecting or self.capture_enabled:return
+        if self.connecting or self.capture_enabled or getattr(self,'_page_stop_pending',False):return
         if self.client and self.client.connected:
-            self.connect_button.configure(state='disabled');self._background(lambda:self._set_mode(True))
+            expected=(self.client,self.connection_generation)
+            self.connect_button.configure(state='disabled');self._background(lambda:self._set_mode(True,expected=expected))
         else:self.connect_page()
 
     def reload_records(self):
@@ -606,17 +653,19 @@ class PickerApp:
 
     def _refresh_record_list(self,page,select_id=None):
         selected=select_id or (self.record_list.selection() or [None])[0]
-        records=[];ordered=False
+        records=[];ordered=False;note=''
         if page:
             try:
                 workspace=self._workspace()
                 records=workspace.list_page_captures(page)
                 ordered=workspace.page_sequence(page)['ordered']
+                note=workspace.page_note(page)
             except Exception as error:
                 self._log('读取本页控件失败：'+str(error));self.status.set(self._safe_text(error,130))
         self._page_records=records
+        self._page_note=note
         self.sequence_ordered.set(ordered)
-        self.records_heading.set(f'本页控件 · {len(records)}')
+        self.records_heading.set(f'本页控件 · {len(records)}'+(' · 有说明' if note else ''))
         self.record_list.set_records(records,selected_id=selected)
         self.record_list.set_ordered(ordered)
         self._send_state().select(self._page_revision())
@@ -628,11 +677,109 @@ class PickerApp:
         return next((record for record in self._page_records if record['captureId']==selected),None)
 
     def _record_selection_changed(self):
-        blocked=self.exporting or self.sending or self.closing or bool(self._pending_save_count()) or bool(self.editor_window)
+        blocked=self.exporting or self.sending or self.closing or self.connecting or bool(self._pending_save_count()) or bool(self.editor_window)
         self.record_list.set_busy(blocked)
         self.record_list.set_ordered(self.sequence_ordered.get())
         self.sequence_check.configure(state='disabled' if blocked or not self._page_records else 'normal')
+        try:page_available=bool(self._selected_page())
+        except ValueError:page_available=False
+        if hasattr(self,'records_add_button'):
+            self.records_add_button.configure(state='disabled' if blocked or not page_available else 'normal')
+            self.records_remove_button.configure(state='disabled' if blocked or not page_available or not (self._page_records or getattr(self,'_page_note','')) else 'normal')
+            for index in (0,1):self.records_add_menu.entryconfigure(index,state='disabled' if blocked or not page_available else 'normal')
+            for index,enabled in ((0,bool(self._selected_record())),(1,bool(self._page_records)),(3,bool(getattr(self,'_page_note','')))):
+                self.records_remove_menu.entryconfigure(index,state='normal' if enabled and page_available and not blocked else 'disabled')
         self._queue_fit()
+
+    def _record_action_ready(self):
+        if not self._can_edit_records():return False
+        if self.connecting:
+            self.status.set('正在连接网页，请完成后再修改本页资料。');return False
+        try:self._selected_page()
+        except ValueError:
+            self.status.set('请先选中要管理的网页。');return False
+        return True
+
+    def _show_records_menu(self,button,menu):
+        if not self._record_action_ready():return
+        self._record_selection_changed()
+        try:menu.tk_popup(button.winfo_rootx(),button.winfo_rooty()+button.winfo_height())
+        finally:menu.grab_release()
+
+    def show_records_add_menu(self):
+        self._show_records_menu(self.records_add_button,self.records_add_menu)
+
+    def show_records_remove_menu(self):
+        self._show_records_menu(self.records_remove_button,self.records_remove_menu)
+
+    def collect_page_controls(self):
+        if not self._record_action_ready():return
+        if self.capture_enabled:
+            self.status.set('采集已开启，请到所选网页右键标注控件。');return
+        self.connect_and_capture()
+
+    def _record_page_unchanged(self,page,workspace):
+        if self._selected_page()!=page or self._workspace().root!=workspace.root:
+            raise RuntimeError('当前网页或资料目录已变化，请重新选择后再修改。')
+
+    def _store_page_note(self,page,note,*,workspace=None,expected_note=None):
+        if self.exporting or self.sending or self.closing or self.connecting or self._pending_save_count():
+            raise RuntimeError('正在保存、连接或交接，请完成后再保存页面说明。')
+        workspace=workspace or self._workspace()
+        self._record_page_unchanged(page,workspace)
+        saved=workspace.set_page_note(page,note,expected_note=expected_note)
+        self._refresh_record_list(page)
+        self.status.set('已保存页面说明，下次发送会带上这项说明。' if saved else '已移除页面说明，控件与旧交接快照保留。')
+        return saved
+
+    def edit_page_note(self):
+        if not self._record_action_ready():return
+        try:
+            page=self._selected_page();workspace=self._workspace();initial=workspace.page_note(page)
+        except Exception as error:self.status.set(self._safe_text(error,160));return
+        w=tk.Toplevel(self.root);self.editor_window=w;w.title('页面说明');w.resizable(False,False);w.transient(self.root);w.attributes('-topmost',True)
+        body=ttk.Frame(w,padding=12);body.pack(fill='both',expand=True);body.columnconfigure(0,weight=1)
+        hint=ttk.Label(body,text='补充本页的用途、使用条件和注意事项，操作仍以本次任务为准。说明独立保存，清空控件时仍会保留。',foreground='#526780',wraplength=400,justify='left');hint.grid(row=0,column=0,sticky='ew',pady=(0,7))
+        ttk.Label(body,text=self._safe_text(safe_url(page['url']),300),foreground='#526780',wraplength=400).grid(row=1,column=0,sticky='ew',pady=(0,7))
+        field=tk.Text(body,height=8,width=44,wrap='word',font=self.ui_font,undo=True,relief='solid',borderwidth=1);field.insert('1.0',initial);field.grid(row=2,column=0,sticky='ew')
+        error=tk.StringVar();error_label=ttk.Label(body,textvariable=error,foreground='#b42318',wraplength=400);error_label.grid(row=3,column=0,sticky='ew',pady=(5,0))
+        footer=ttk.Frame(body);footer.grid(row=4,column=0,sticky='ew',pady=(7,0))
+        def cancel():
+            self.editor_window=None;w.destroy();self._controls()
+        def save():
+            note=field.get('1.0','end-1c').strip()
+            if not note:
+                error.set('页面说明不能为空；需要移除时请用“−”菜单。');self._queue_fit(w);return
+            if len(note.encode('utf-8'))>MAX_PAGE_NOTE_BYTES:
+                error.set(f'页面说明过长，请缩短到{MAX_PAGE_NOTE_BYTES}字节以内（约{MAX_PAGE_NOTE_BYTES//3}个汉字）。');self._queue_fit(w);return
+            try:self._store_page_note(page,note,workspace=workspace,expected_note=initial)
+            except Exception as failure:error.set(self._safe_text(failure,180));self._queue_fit(w);return
+            cancel()
+        ttk.Button(footer,text='取消',command=cancel).pack(side='right')
+        ttk.Button(footer,text='保存说明',style='Primary.TButton',command=save).pack(side='right',padx=(0,6))
+        w.protocol('WM_DELETE_WINDOW',cancel);w.grab_set();field.focus_set();self._controls();self._fit_window(w,body,430,310,wraps=(hint,error_label))
+
+    def remove_page_note(self):
+        if not self._record_action_ready():return
+        try:
+            page=self._selected_page();workspace=self._workspace();note=workspace.page_note(page)
+            if not note:return
+            if not messagebox.askyesno('移除页面说明','移除当前页面说明？\n本页控件、已发对话和旧交接包保持原样。',parent=self.root):return
+            self._store_page_note(page,'',workspace=workspace,expected_note=note)
+        except Exception as error:self.status.set(self._safe_text(error,160))
+
+    def clear_page_controls(self):
+        if not self._record_action_ready():return
+        try:
+            page=self._selected_page();workspace=self._workspace();ids=[record['captureId'] for record in self._page_records]
+            if not ids:return
+            if not messagebox.askyesno('清空本页控件',f'将本页的{len(ids)}个控件移入本地回收区？\n页面说明保留；其它页面、已发对话和旧交接包保持原样。',parent=self.root):return
+            if not self._record_action_ready():return
+            self._record_page_unchanged(page,workspace)
+            result=workspace.clear_page_captures(page,expected_ids=ids)
+            for capture_id in result['captureIds']:self.records.pop(capture_id,None)
+            self._update_saved_status();self.status.set(f'已将本页{result["count"]}个控件移入回收区，页面说明保留。')
+        except Exception as error:self.status.set(self._safe_text(error,160))
 
     def _select_record(self,capture_id):
         self._record_selection_changed()
@@ -761,7 +908,7 @@ class PickerApp:
                 if not any(row.get('available') and all(row.get(key)==value for key,value in model_selection.items()) for row in self._models):
                     self.status.set('上次选择的模型不在当前可用目录中，请在设置中重新选择。');return
         if getattr(self,'editor_window',None):
-            self.status.set('请先保存或取消当前控件修改，再发送。');self.editor_window.lift();return
+            self.status.set('请先保存或取消当前编辑，再发送。');self.editor_window.lift();return
         if self._pending_save_count():
             self.status.set(SAVE_WAIT_MESSAGE);self._controls();return
         index=self.page_combo.current()
@@ -773,7 +920,9 @@ class PickerApp:
         cdp_endpoint=self.endpoint.get().strip()
         selected_target_id=target.get('id')
         runtime_command=cdp_runtime_command()
-        try:expected_snapshot=self._handoff_snapshot(self._page_records) if send else None
+        try:
+            expected_snapshot=self._handoff_snapshot(self._page_records) if send else None
+            expected_note=page_note_for_bundle(getattr(self,'_page_note','')) if send else ''
         except (ValueError,TypeError,KeyError) as error:
             self.status.set('标注资料无效，请重新核对：'+self._safe_text(error,120));return
         if send and not self._send_state().begin(self._page_revision()):
@@ -801,8 +950,9 @@ class PickerApp:
                 if send:
                     payload=json.loads(Path(bundle['bundlePath']).read_text(encoding='utf-8'))
                     if ([item.get('capture') for item in payload.get('captures',[])]!=expected_snapshot
-                            or bool((payload.get('sequence') or {}).get('ordered'))!=expected_ordered):
-                        raise RuntimeError('标注刚有变化，请先核对最新控件列表，再点击发送。')
+                            or bool((payload.get('sequence') or {}).get('ordered'))!=expected_ordered
+                            or payload.get('pageNote','')!=expected_note):
+                        raise RuntimeError('标注刚有变化，请先核对最新控件列表和页面说明，再点击发送。')
                     self.events.put(('handoff-bundle',bundle))
                     # Import lazily: startup/copy never starts the CLI or calls
                     # a model. The adapter confirms durable session indexing.
@@ -845,6 +995,7 @@ class PickerApp:
 
     def open_settings(self):
         if self.settings_window and self.settings_window.winfo_exists():self.settings_window.lift();return
+        self._reload_browser_settings(prefer_disk=True)
         w=tk.Toplevel(self.root);self.settings_window=w;w.title('连接与交接设置');w.resizable(False,False);w.transient(self.root);w.attributes('-topmost',True)
         body=ttk.Frame(w,padding=12);body.pack(fill='both',expand=True);body.columnconfigure(0,weight=1)
         tabs=ttk.Notebook(body);tabs.grid(row=0,column=0,columnspan=3,sticky='nsew')
@@ -862,7 +1013,10 @@ class PickerApp:
         ttk.Label(paths,text='Chrome 路径').grid(row=4,column=0,sticky='w',pady=(10,0))
         chrome=ttk.Entry(paths,textvariable=self.chrome_path);chrome.grid(row=4,column=1,sticky='ew',pady=(10,0))
         browse_chrome=ttk.Button(paths,text='选择',width=5,command=self.choose_chrome);browse_chrome.grid(row=4,column=2,padx=(7,0),pady=(10,0))
-        profile_hint=ttk.Label(paths,text='Chrome 路径留空时自动查找已安装的 Chrome 和便携包的可选 Chrome。没有浏览器时运行 Prepare-Chrome.cmd。9222 被占用可填写 http://127.0.0.1:9223 并保存。专用 Chrome 会保留自己单独的登录资料。',foreground='#526780',wraplength=480,justify='left');profile_hint.grid(row=5,column=0,columnspan=3,sticky='ew',pady=(10,0))
+        ttk.Label(paths,text='Chrome 资料目录').grid(row=5,column=0,sticky='w',pady=(10,0))
+        chrome_profile=ttk.Entry(paths,textvariable=self.chrome_profile_path);chrome_profile.grid(row=5,column=1,sticky='ew',pady=(10,0))
+        browse_profile=ttk.Button(paths,text='选择',width=5,command=self.choose_chrome_profile);browse_profile.grid(row=5,column=2,padx=(7,0),pady=(10,0))
+        profile_hint=ttk.Label(paths,text='Chrome 路径留空会自动查找。资料目录独立保存，换学习目录不会改变；选择旧专用目录可继续登录状态，不搬移资料。仅新启动使用此设置；复用端点时实际资料身份另行核对。无浏览器可运行 Prepare-Chrome.cmd；端口占用可改为 9223。',foreground='#526780',wraplength=480,justify='left');profile_hint.grid(row=6,column=0,columnspan=3,sticky='ew',pady=(10,0))
         ttk.Label(backend,text='ZCode CLI').grid(row=0,column=0,sticky='w',padx=(0,10))
         zcode=ttk.Entry(backend,textvariable=self.zcode_path,width=42);zcode.grid(row=0,column=1,sticky='ew')
         browse_zcode=ttk.Button(backend,text='选择',width=5,command=self.choose_zcode);browse_zcode.grid(row=0,column=2,padx=(7,0))
@@ -895,7 +1049,7 @@ class PickerApp:
         secondary=ttk.Frame(body);secondary.grid(row=1,column=0,columnspan=2,sticky='w',pady=(10,0))
         ttk.Button(secondary,text='打开记录目录',style='Quiet.TButton',command=self.open_record_folder).pack(side='left')
         ttk.Button(secondary,text='查看日志',style='Quiet.TButton',command=self.open_log).pack(side='left',padx=(8,0))
-        self._settings_connection_controls=(ep,chrome,browse_chrome)
+        self._settings_connection_controls=(ep,chrome,browse_chrome,chrome_profile,browse_profile)
         self._settings_workspace_controls=(folder,browse,recommend)
         self._settings_zcode_controls=(zcode,browse_zcode,self.backend_probe_button)
         self._settings_desktop_controls=(discovery,browse_bridge,self.install_bridge_button,self.desktop_connect_button,self.models_refresh_button,self.model_provider_combo,self.model_combo,self.desktop_workspace_button)
@@ -909,14 +1063,33 @@ class PickerApp:
             if getattr(self,'_settings_load_failed',False) and not allow_repair:
                 raise SettingsError('原配置读取失败，请在设置中“保存并完成”确认重建；原文件未改动。')
             if getattr(self,'_model_provider_pending',None):raise SettingsError('请为所选服务商选择模型，或选择跟随后端。')
+            browser_original=getattr(self,'_browser_settings_original',None)
+            browser_pending=getattr(self,'_browser_settings_pending',None)
+            browser=self._browser_form_values()
+            if browser_pending is not None and browser==browser_original:
+                browser=browser_pending;browser_original=browser_pending
             value=clean_settings({'schemaVersion':1,'workspaceDir':self.workspace_value,
                 'zcodeCli':self.zcode_path.get(),'chromeExe':self.chrome_path.get(),
+                'chromeProfileDir':self.chrome_profile_path.get(),
                 'cdpEndpoint':self.endpoint.get(),
                 'desktopBridgeFile':self._bridge_discovery(),
-                'modelSelection':getattr(self,'_model_selection',None)})
+                'modelSelection':getattr(self,'_model_selection',None),**browser})
             if not value['workspaceDir']:raise SettingsError('请选择固定的学习工作区。')
+            if not value['chromeProfileDir']:raise SettingsError('请选择固定的专用 Chrome 资料目录。')
             if create_workspace:Path(value['workspaceDir']).mkdir(parents=True,exist_ok=True)
-            self._settings_store.save(value)
+            options={}
+            baseline=getattr(self,'_browser_settings_baseline',None)
+            if baseline is not None and not (allow_repair and getattr(self,'_settings_load_failed',False)):
+                options={'browser_baseline':baseline,'browser_original':browser_original}
+            saved=self._settings_store.save(value,**options)
+            self._browser_settings_baseline=PickerSettings.browser_values(saved)
+            override=getattr(self,'_endpoint_override',None)
+            if override is not None and value.get('cdpEndpoint')!=clean_settings({'schemaVersion':1,'cdpEndpoint':override})['cdpEndpoint']:
+                self._endpoint_override=None
+            if self._browser_settings_idle(allow_dialog=True):self._apply_browser_settings(saved)
+            else:
+                self._browser_settings_pending=PickerSettings.browser_values(saved)
+                self._browser_settings_original=self._browser_form_values()
             self._settings_warning=''
             self._settings_load_failed=False
             return True
@@ -928,6 +1101,54 @@ class PickerApp:
         if self.sending or self.exporting or self.closing or self._pending_save_count() or (self.client and self.client.connected):return
         self.workspace_path.set(str(recommended_workspace().resolve()))
         if self._persist_settings(create_workspace=True):self.reload_records()
+
+    def _browser_form_values(self):
+        return {'chromeExe':self.chrome_path.get(),'chromeProfileDir':self.chrome_profile_path.get(),
+                'cdpEndpoint':self.endpoint.get()}
+
+    def _browser_settings_idle(self,allow_dialog=False):
+        if getattr(self,'client',None) and self.client.connected:return False
+        if any(getattr(self,name,False) for name in ('connecting','sending','exporting','closing','busy',
+                'editor_window','_browser_launch_active','_page_refresh_active','_backend_probe_active',
+                '_model_catalog_active','_desktop_connection_active','_bridge_install_active','_open_session_active')):return False
+        if self._pending_save_count():return False
+        window=getattr(self,'settings_window',None)
+        if window and not allow_dialog:
+            try:
+                if window.winfo_exists():return False
+            except tk.TclError:pass
+        return True
+
+    def _apply_browser_settings(self,saved):
+        previous=(getattr(self,'_browser_settings_original',None) or {}).get('cdpEndpoint',self.endpoint.get()).strip()
+        self.chrome_path.set(saved.get('chromeExe',''))
+        profile=PickerSettings.choose_chrome_profile(saved.get('chromeProfileDir'),default_workspace().parent/'CDP-Chrome-Profile')
+        self.chrome_profile_path.set(str(profile))
+        self.endpoint.set(getattr(self,'_endpoint_override',None) or saved.get('cdpEndpoint') or DEFAULT_CDP_ENDPOINT)
+        self._browser_settings_baseline=PickerSettings.browser_values(saved)
+        self._browser_settings_original=self._browser_form_values()
+        self._browser_settings_pending=None
+        if previous!=self.endpoint.get().strip():
+            self.pages=[];self._refresh_selected_id=None;self.current_target=None;self.current_identity=None
+            self.page_combo.configure(values=())
+            self.page_choice.set('CDP 地址已更新，请刷新后选页')
+            self._update_saved_status()
+
+    def _reload_browser_settings(self,prefer_disk=False):
+        store=getattr(self,'_settings_store',None)
+        if store is None or not self._browser_settings_idle():return True
+        original=getattr(self,'_browser_settings_original',None)
+        if not prefer_disk and original is not None and self._browser_form_values()!=original:return True
+        try:
+            if not store.path.exists():return True
+            saved=store.load()
+        except (SettingsError,OSError) as error:
+            self._settings_load_failed=True
+            self.status.set('本机浏览器设置读取失败：'+self._safe_text(error,150));return False
+        self._settings_load_failed=False
+        if PickerSettings.browser_values(saved)!=getattr(self,'_browser_settings_baseline',None) or getattr(self,'_browser_settings_pending',None) is not None:
+            self._apply_browser_settings(saved)
+        return True
 
     def _model_scope(self):
         return ('desktop-native-bridge',self._bridge_discovery(),self.workspace_value.strip())
@@ -1161,6 +1382,8 @@ class PickerApp:
 
     def _reset_connection(self):
         self.capture_enabled=False;self.current_target=None;self.current_identity=None
+        self._capture_stop_ticket=None;self._page_stop_pending=False
+        self._page_stop_ready=None
         self.capture_status.set('采集未开启');self.status.set('已关闭采集；Chrome 与标签页保持原样。');self.endpoint_entry.configure(state='normal');self._controls()
 
     def on_close(self):
@@ -1217,7 +1440,9 @@ class PickerApp:
                     if barrier:barrier.set()
                     return
                 token=uuid.uuid4().hex
-                with self._save_lock:self._pending_saves[token]=generation
+                with self._save_lock:
+                    if generation!=self.connection_generation:return
+                    self._pending_saves[token]=generation
                 event={**event,'_pickerSaveToken':token}
         self.events.put(('cdp',(generation,event)))
 
@@ -1246,9 +1471,13 @@ class PickerApp:
     def _handle_cdp(self, event):
         method = event.get('method')
         params = event.get('params') or {}
-        if method == 'Runtime.bindingCalled' and params.get('name') == BINDING:
+        if method == 'Runtime.bindingCalled' and params.get('name') == STOP_BINDING:
+            self._stop_capture_from_banner(params.get('payload'))
+        elif method == 'Runtime.bindingCalled' and params.get('name') == BINDING:
             token=event.get('_pickerSaveToken')
-            if not self.capture_enabled or not self.client or not self.client.connected:
+            with self._save_lock:admitted=self._pending_saves.get(token)==self.connection_generation
+            if (not self.client or not self.client.connected
+                    or not self.capture_enabled and not (admitted and getattr(self,'_page_stop_pending',False))):
                 self._finish_pending_save(token)
                 return
             payload = params.get('payload', '')
@@ -1271,18 +1500,47 @@ class PickerApp:
             if not frame.get('parentId') and frame.get('url') and self.current_identity:
                 if identity(frame['url']) != self.current_identity and self.capture_enabled:
                     self._log('页面身份已变化，暂停采集；核对新页面后可重新开启。')
-                    self._background(lambda: self._set_mode(False))
+                    client,generation=self.client,self.connection_generation
+                    self._background(lambda: self._set_mode(False,expected=(client,generation)))
+
+    def _stop_capture_from_banner(self,payload):
+        ticket=getattr(self,'_capture_stop_ticket',None)
+        client,generation=self.client,self.connection_generation
+        if not ticket or not client or not client.connected or not isinstance(payload,str) or len(payload)>300:return
+        try:request=json.loads(payload)
+        except ValueError:return
+        if request!={'schemaVersion':1,'reason':'user-stop','source':'banner','ticket':ticket}:return
+        self._capture_stop_ticket=None
+        self._page_stop_pending=True
+        self._page_stop_ready=None
+        self.status.set('正在停止本页采集…')
+        def stop():
+            try:self._set_mode(False,expected=(client,generation))
+            finally:self.events.put(('page-stop-finished',(client,generation)))
+        self._background(stop)
+
+
+    def _finish_page_stop_if_ready(self):
+        expected=getattr(self,'_page_stop_ready',None)
+        if not getattr(self,'_page_stop_pending',False) or expected is None:return
+        if expected!=(self.client,self.connection_generation):return
+        if self._pending_save_count():
+            self.status.set('正在保存已接收的标注，完成后断开本页采集…')
+            return
+        self.disconnect()
 
 
     def _refresh_pages_backend(self):
         endpoint = self.endpoint.get().strip()
+        self._page_refresh_active=True;self._page_refresh_endpoint=endpoint
         def refresh():
-            client = CDPClient(endpoint)
             try:
+                client = CDPClient(endpoint)
                 pages = [page for page in client.list_pages() if urlsplit(page.get('url', '')).scheme in {'http', 'https', 'file'}]
-                self.events.put(('pages', pages))
+                self.events.put(('pages-result', {'endpoint':endpoint,'pages':pages}))
             except Exception as error:
                 raise RuntimeError('尚未找到可连接的浏览器。可先点击“启动专用 Chrome”；若已启动，请检查 CDP 地址。') from error
+            finally:self.events.put(('pages-refresh-finished',endpoint))
         self._background(refresh)
 
 
@@ -1293,14 +1551,30 @@ class PickerApp:
             self._log('已选择 Chrome 程序路径；点击启动按钮生效。')
 
 
+    def choose_chrome_profile(self):
+        directory=filedialog.askdirectory(title='选择专用 Chrome 用户资料根目录',
+            initialdir=self.chrome_profile_path.get(),mustexist=False,parent=self.root)
+        if directory:
+            self.chrome_profile_path.set(directory)
+            self._log('已选择专用 Chrome 资料目录；保存后用于新启动，已有浏览器与资料保持原样。')
+
+
     def launch_browser(self):
+        if not self._reload_browser_settings():return
+        if getattr(self,'_browser_launch_active',False):return
         endpoint = self.endpoint.get().strip()
         chrome = self.chrome_path.get().strip() or None
-        profile = default_workspace().parent / 'CDP-Chrome-Profile'
+        try:
+            selected_profile=self.chrome_profile_path.get().strip()
+            if not selected_profile:raise SettingsError('请选择固定的专用 Chrome 资料目录。')
+            profile=Path(clean_settings({'schemaVersion':1,'chromeProfileDir':selected_profile})['chromeProfileDir']).expanduser().resolve()
+        except SettingsError as error:
+            self.status.set(str(error));return
         index=self.page_combo.current()
         selected=self.current_target if self.client and self.client.connected else self.pages[index] if 0<=index<len(self.pages) else None
         target_id=selected.get('id') if selected else None
         self.launch_button.configure(state='disabled')
+        self._browser_launch_active=True
         self.status.set('正在准备专用 Chrome…')
         def launch():
             try:
@@ -1312,7 +1586,7 @@ class PickerApp:
 
 
     def connect_page(self):
-        if self.connecting or (self.client and self.client.connected):
+        if self.connecting or (self.client and self.client.connected) or getattr(self,'_page_stop_pending',False) or self._pending_save_count():
             return
         index = self.page_combo.current()
         if index < 0 or index >= len(self.pages):
@@ -1335,6 +1609,7 @@ class PickerApp:
                     client.call('Runtime.enable')
                     client.call('Page.enable')
                     client.call('Runtime.addBinding', {'name': BINDING})
+                    client.call('Runtime.addBinding', {'name': STOP_BINDING})
                     client.call('Runtime.evaluate', {'expression': SCRIPT.read_text(encoding='utf-8'), 'returnByValue': True})
                 except Exception:
                     client.close()
@@ -1347,38 +1622,60 @@ class PickerApp:
         self._background(connect)
 
 
-    def _disconnect_now(self):
-        client, self.client = self.client, None
-        if client:
-            try:
-                if self.init_script_id:
-                    client.call('Page.removeScriptToEvaluateOnNewDocument', {'identifier': self.init_script_id}, timeout=2)
-                client.call('Runtime.evaluate', {'expression': 'window.__CDP_PICKER_AUTO_ENABLE__ = false; window.__cdpControlPicker && window.__cdpControlPicker.disable()', 'returnByValue': True}, timeout=2)
-            except Exception:
-                pass
-            client.close()
-        self.init_script_id = None
+    def _disconnect_now(self,*,expected=None):
+        with self._capture_mode_lock:
+            if expected is not None and expected!=(self.client,self.connection_generation):return False
+            client, self.client = self.client, None
+            self._capture_stop_ticket=None
+            if client:
+                try:
+                    if self.init_script_id:
+                        client.call('Page.removeScriptToEvaluateOnNewDocument', {'identifier': self.init_script_id}, timeout=2)
+                    client.call('Runtime.evaluate', {'expression': DISABLE_PICKER, 'returnByValue': True}, timeout=2)
+                except Exception:
+                    pass
+                client.close()
+            self.init_script_id = None
+            return True
 
 
     def disconnect(self):
-        self.connection_generation += 1
+        with self._save_lock:
+            if self._pending_saves:
+                self.status.set(SAVE_WAIT_MESSAGE)
+                return
+            client=self.client
+            self.connection_generation += 1
+            generation=self.connection_generation
+        self._capture_stop_ticket=None;self._page_stop_pending=True;self._page_stop_ready=None
+        self.status.set('正在停止采集并断开所选网页…')
+        self._controls()
         def disconnect():
-            self._disconnect_now()
-            self.events.put(('disconnected', None))
+            if self._disconnect_now(expected=(client,generation)):
+                self.events.put(('disconnected', generation))
         self._background(disconnect)
 
 
-    def _set_mode(self, enabled):
-        client = self.client
+    def _set_mode(self, enabled, *, expected=None):
+        with self._capture_mode_lock:
+            current=(self.client,self.connection_generation)
+            if expected is not None and expected!=current:return
+            self._set_connected_mode(enabled,*current)
+
+    def _set_connected_mode(self,enabled,client,generation):
         if not client or not client.connected:
             raise RuntimeError('请先连接指定页面。')
+        self._capture_stop_ticket=None
         if self.init_script_id:
             client.call('Page.removeScriptToEvaluateOnNewDocument', {'identifier': self.init_script_id})
             self.init_script_id = None
         if enabled:
             current = client.call('Runtime.evaluate', {'expression': 'location.href', 'returnByValue': True})
             self.current_identity = identity(current.get('result', {}).get('value', ''))
-            source = 'window.__CDP_PICKER_AUTO_ENABLE__ = true;\n' + SCRIPT.read_text(encoding='utf-8')
+            ticket=uuid.uuid4().hex
+            self._capture_stop_ticket=ticket
+            source=('if (window === window.top) { window.__CDP_PICKER_AUTO_ENABLE__ = true; '
+                    f'window.__CDP_PICKER_STOP_TICKET__ = {json.dumps(ticket)}; }}\n'+SCRIPT.read_text(encoding='utf-8'))
             self.init_script_id = client.call('Page.addScriptToEvaluateOnNewDocument', {'source': source})['identifier']
             result = client.call('Runtime.evaluate', {'expression': source, 'returnByValue': True})
             enabled_result = client.call('Runtime.evaluate', {'expression': 'window.__cdpControlPicker.enable()', 'returnByValue': True})
@@ -1389,16 +1686,20 @@ class PickerApp:
                 raise RuntimeError('页面没有确认采集开启，请核对目标网页。')
             probe = client.call('Runtime.evaluate', {'expression': "(() => { const h=document.getElementById('__cdp_control_picker_root__'); return !!(window===window.top && h && h.isConnected && getComputedStyle(h).position==='fixed' && h.getBoundingClientRect().width>0); })()", 'returnByValue': True})
             if probe.get('exceptionDetails') or probe.get('result', {}).get('value') is not True:
-                client.call('Runtime.evaluate', {'expression': 'window.__CDP_PICKER_AUTO_ENABLE__ = false; window.__cdpControlPicker && window.__cdpControlPicker.disable()', 'returnByValue': True})
+                client.call('Runtime.evaluate', {'expression': DISABLE_PICKER, 'returnByValue': True})
                 raise RuntimeError('网页采集层未显示，请换普通主页面后再试。')
         else:
-            client.call('Runtime.evaluate', {'expression': 'window.__CDP_PICKER_AUTO_ENABLE__ = false; window.__cdpControlPicker && window.__cdpControlPicker.disable()', 'returnByValue': True})
-        self.events.put(('capture-mode', enabled))
+            response=client.call('Runtime.evaluate', {'expression': DISABLE_PICKER, 'returnByValue': True})
+            if response.get('exceptionDetails'):
+                raise RuntimeError('页面未确认停止采集，请使用主窗“关闭”。')
+        self.events.put(('capture-mode', (generation,enabled)))
 
 
     def toggle_capture(self):
+        if getattr(self,'_page_stop_pending',False):return
         enabled = not self.capture_enabled
-        self._background(lambda: self._set_mode(enabled))
+        expected=(self.client,self.connection_generation)
+        self._background(lambda: self._set_mode(enabled,expected=expected))
 
 
     def _workspace(self):
@@ -1411,13 +1712,22 @@ class PickerApp:
         durable = selected / '.capture-kit' / 'cdp-page-contract'
         learning_source=source.parent/'cdp-learn-and-verify'
         learning_durable=durable.parent/'cdp-learn-and-verify'
+        runtime_source=source.parent/'cdp-browser-runtime'
+        runtime_durable=durable.parent/'cdp-browser-runtime'
         if not (learning_source/'SKILL.md').is_file():
             raise RuntimeError('交付包缺少 CDP 学习验证技能，请使用完整新版。')
+        if not (runtime_source/'SKILL.md').is_file():
+            raise RuntimeError('交付包缺少独立 CDP 操作技能，请使用完整新版。')
+        skill_copies=[(source,durable),(learning_source,learning_durable),(runtime_source,runtime_durable)]
+        delivery_source=source.parent/'cdp-service-delivery'
+        if (delivery_source/'SKILL.md').is_file():
+            skill_copies.append((delivery_source,durable.parent/delivery_source.name))
         with self._workspace_lock:
-            if selected not in self._prepared_workspaces or not (durable / 'SKILL.md').is_file() or not (learning_durable/'SKILL.md').is_file():
+            if (selected not in self._prepared_workspaces or
+                    any(not (path/'SKILL.md').is_file() for _,path in skill_copies)):
                 durable.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(source, durable, dirs_exist_ok=True)
-                shutil.copytree(learning_source,learning_durable,dirs_exist_ok=True)
+                for source_path,destination in skill_copies:
+                    shutil.copytree(source_path,destination,dirs_exist_ok=True)
                 self._prepared_workspaces.add(selected)
         return Workspace(selected, skill_path=durable / 'SKILL.md')
 
@@ -1467,8 +1777,44 @@ class PickerApp:
             self.reload_records()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def _run_picker_request(request_path,output_path):
+    """One bounded file request for the no-console packaged application."""
+    from picker_cli import MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, dispatch, parse_request
+    request_path=Path(request_path).expanduser().resolve()
+    output_path=Path(output_path).expanduser().resolve()
+    if request_path==output_path:
+        raise ValueError('请求和结果必须使用不同文件。')
+    request_id=None
+    try:
+        with request_path.open('rb') as stream:data=stream.read(MAX_REQUEST_BYTES+1)
+        request=parse_request(data)
+        response=dispatch(request,PickerSettings(),legacy_profile=default_workspace().parent/'CDP-Chrome-Profile')
+    except (OSError,ValueError,RecursionError) as error:
+        response={'id':request_id,'ok':False,'error':{
+            'code':getattr(error,'code','invalid-request'),
+            'message':str(error) if isinstance(error,ValueError) and hasattr(error,'code') else '无法读取有效的请求文件。'}}
+    except Exception:
+        response={'id':request_id,'ok':False,'error':{'code':'internal-error','message':'请求未能完成。'}}
+    try:
+        content=json.dumps(response,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n'
+        if len(content.encode('utf-8'))>MAX_RESPONSE_BYTES:raise ValueError
+    except (TypeError,ValueError,RecursionError):
+        response={'id':None,'ok':False,'error':{'code':'internal-error','message':'请求结果过大或无法编码。'}}
+        content=json.dumps(response,ensure_ascii=False,indent=2)+'\n'
+    atomic_write(output_path,content)
+    return response
+
+
+def main(argv=None):
+    arguments=list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0]=='--service-library':
+        from service_library import main as service_library_main
+        return service_library_main(arguments[1:])
+    if arguments and arguments[0]=='--cli':
+        from picker_cli import main as picker_cli_main
+        return picker_cli_main(arguments[1:])
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog='Use --cli --help for picker commands or --service-library --help for service registry commands.')
     parser.add_argument('--workspace', type=Path)
     parser.add_argument('--endpoint', help='Override the saved loopback CDP address for this launch.')
     parser.add_argument('--smoke-test', type=Path, help='Create the UI without connecting, write a startup report, then exit.')
@@ -1479,11 +1825,17 @@ def main():
     parser.add_argument('--desktop-bridge',type=Path,help='Explicit desktop bridge discovery file; never a token value.')
     parser.add_argument('--zcode-cli',help='ZCode CLI command name or exe/cmd/bat/cjs/mjs/js path; blank auto-detects.')
     parser.add_argument('--cdp-task',type=Path,help='Run one scoped CDP task without opening a window.')
-    parser.add_argument('--output',type=Path,help='Structured JSON result for --cdp-task (stdout is not required).')
-    args = parser.parse_args()
-    if sum(bool(mode) for mode in (args.backend_check,args.desktop_check,args.cdp_task,args.package_check,args.smoke_test,args.prepare_chrome))>1:
+    parser.add_argument('--picker-request',type=Path,help='Run one picker backend JSON request without opening a window.')
+    parser.add_argument('--output',type=Path,help='Structured JSON result for --cdp-task or --picker-request (stdout is not required).')
+    args = parser.parse_args(arguments)
+    if sum(bool(mode) for mode in (args.backend_check,args.desktop_check,args.cdp_task,args.picker_request,args.package_check,args.smoke_test,args.prepare_chrome))>1:
         parser.error('Choose only one diagnostic or task mode')
-    if args.output and not args.cdp_task:parser.error('--output is only valid with --cdp-task')
+    if args.output and not (args.cdp_task or args.picker_request):parser.error('--output is only valid with --cdp-task or --picker-request')
+    if args.picker_request:
+        if not args.output:parser.error('--picker-request requires --output')
+        try:result=_run_picker_request(args.picker_request,args.output)
+        except (OSError,ValueError):parser.error('Cannot write --output, or request and output are the same file')
+        raise SystemExit(0 if result.get('ok') is True else 2)
     if args.prepare_chrome:
         if not args.prepare_chrome.parent.is_dir():parser.error('--prepare-chrome report directory must already exist')
         from chrome_setup import prepare_optional_chrome
@@ -1549,6 +1901,7 @@ def main():
         import websocket
         report = {'version': VERSION, 'uiMode': 'floating', 'controlPresentation': 'rows', 'fontAwareLayout': True, 'minimumCollapsedWindowSize': [280, 210], 'originalToolbarLayout': True, 'persistentSendFeedback': True, 'contentSendGuard': True, 'chromeWindowActivation': True, 'controlManagement': ['view', 'edit', 'soft-delete', 'reorder', 'declare-sequence'], 'automaticModelCalls': False, 'handoffBackend': 'zcode-native-extension-host', 'requestedPermissionMode': 'yolo', 'permissionScope': 'native-session-request', 'nativePermissionVerified': False, 'zcodeRunnerImported': 'zcode_runner' in sys.modules, 'pickerScriptExists': SCRIPT.is_file(), 'bundledSkillExists': (skill_source() / 'SKILL.md').is_file(), 'iconExists': ICON.is_file(), 'tkVersion': tk.TkVersion, 'websocketVersion': websocket.__version__, 'openedWindow': False, 'connectedBrowser': False}
         report.update(defaultHandoffIntent='learn-and-verify',actionPolicy='infer-from-purpose',manualActionSelection=False,headlessCdpTask=True,
+                      learningPlan=learning_task_intent()['learningPlan'],compactLearningInput=True,
                       networkOperations=['observe-network','query-json'],
                       backendSelection='path-cli-first',backendDiagnostic=True,
                       backendSelectionScope='cli-diagnostic-only',
@@ -1556,7 +1909,8 @@ def main():
                       desktopBridgeApi=importlib.util.find_spec('desktop_bridge') is not None,
                       persistentSettings=True,modelCatalogSource='zcode-desktop-composer',sessionModelSelection=True,
                       cdpTaskScriptExists=(RESOURCE_DIR/'cdp_task.js').is_file(),
-                      learningSkillExists=(RESOURCE_DIR/'skills'/'cdp-learn-and-verify'/'SKILL.md').is_file())
+                      learningSkillExists=(RESOURCE_DIR/'skills'/'cdp-learn-and-verify'/'SKILL.md').is_file(),
+                      runtimeSkillExists=(RESOURCE_DIR/'skills'/'cdp-browser-runtime'/'SKILL.md').is_file())
         args.package_check.parent.mkdir(parents=True, exist_ok=True)
         args.package_check.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
         return
@@ -1582,4 +1936,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

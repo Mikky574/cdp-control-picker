@@ -496,6 +496,30 @@ class BackgroundHandoffTests(unittest.TestCase):
         self.assertTrue(self.handoff().send(self.bundle)['duplicate'])
         self.assertEqual(len(self.server.calls), 2)
 
+    def test_two_phase_plan_has_its_own_backend_dedup_identity(self):
+        self.learning_bundle()
+        old = self.handoff().send(self.bundle)
+        path = Path(self.bundle['bundlePath'])
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload['taskIntent']['learningPlan'] = 'frontend-then-backend-v1'
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        self.assertTrue(inspect_handoff(self.root, self.bundle)['canSubmit'])
+        current = self.handoff().send(self.bundle)
+        self.assertNotEqual(current['fingerprint'], old['fingerprint'])
+        self.assertNotEqual(current['requestId'], old['requestId'])
+        self.assertTrue(self.handoff().send(self.bundle)['duplicate'])
+        self.assertEqual(len(self.server.calls), 2)
+
+    def test_unknown_learning_plan_stops_before_model(self):
+        self.learning_bundle()
+        path = Path(self.bundle['bundlePath'])
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload['taskIntent']['learningPlan'] = 'unknown-plan'
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        with self.assertRaises(HandoffError):
+            self.handoff().send(self.bundle)
+        self.assertEqual(self.server.calls, [])
+
     def test_unknown_action_policy_stops_before_index_or_model(self):
         self.learning_bundle()
         path = Path(self.bundle['bundlePath'])
@@ -769,6 +793,24 @@ class BackgroundHandoffTests(unittest.TestCase):
              'capture': item.get('capture')} for item in payload['captures']]}
         expected = hashlib.sha256(json.dumps(legacy_identity, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
         self.assertEqual(self.handoff()._bundle(self.bundle)[-1], expected)
+
+    def test_page_note_participates_in_fingerprint(self):
+        page = 'https://example.test/orders'
+        baseline = inspect_handoff(self.root, self.bundle)['fingerprint']
+        self.workspace.set_page_note(page, '用于查看待处理订单。')
+        with_note = self.workspace.export_page_bundle(page)
+        modified = inspect_handoff(self.root, with_note)['fingerprint']
+        self.assertNotEqual(modified, baseline)
+        self.assertEqual(inspect_handoff(self.root, self.workspace.export_page_bundle(page))['fingerprint'], modified)
+        self.workspace.set_page_note(page, '')
+        self.assertEqual(inspect_handoff(self.root, self.workspace.export_page_bundle(page))['fingerprint'], baseline)
+
+        path = Path(with_note['bundlePath'])
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload['pageNote'] = {'name': '结构化内容不是页面说明'}
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        with self.assertRaisesRegex(HandoffError, '页面说明格式无效'):
+            inspect_handoff(self.root, with_note)
 
     def test_control_edits_removal_order_and_explicit_sequence_change_fingerprint(self):
         path = Path(self.bundle['bundlePath'])

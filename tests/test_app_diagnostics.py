@@ -11,7 +11,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
@@ -78,6 +78,7 @@ class AppDiagnosticsTests(unittest.TestCase):
         picker,workspace=self.prepared_sender()
         picker._settings_store=PickerSettings(workspace.root/'fixture-settings.json')
         picker.chrome_path=FakeValue('')
+        picker.chrome_profile_path=FakeValue(str(workspace.root/'dedicated-browser-data'))
         picker._model_selection=None;picker._models=[];picker._model_catalog_scope=None
         picker.model_provider_choice=FakeValue('跟随后端当前模型')
         picker.model_choice=FakeValue('');picker.model_catalog_status=FakeValue('')
@@ -516,6 +517,81 @@ class AppDiagnosticsTests(unittest.TestCase):
             self.assertTrue(report['headlessCdpTask'])
             self.assertTrue(report['cdpTaskScriptExists'])
             self.assertTrue(report['learningSkillExists'])
+            self.assertTrue(report['runtimeSkillExists'])
+            self.assertTrue(report['compactLearningInput'])
+            self.assertEqual(report['learningPlan'], 'frontend-then-backend-v1')
+
+    def test_cli_arguments_are_forwarded_before_the_gui_parser(self):
+        calls=[]
+        with patch.dict(sys.modules,{'picker_cli':SimpleNamespace(main=lambda argv:calls.append(argv) or 7)}), \
+             patch.object(app.tk,'Tk',side_effect=AssertionError('CLI must not construct Tk')):
+            result=app.main(['--cli','--settings','fixture.json','config','show'])
+        self.assertEqual(result,7)
+        self.assertEqual(calls,[['--settings','fixture.json','config','show']])
+
+    def test_file_picker_request_uses_shared_dispatch_without_tk_and_preserves_request(self):
+        with tempfile.TemporaryDirectory(prefix='picker-file-api-') as temporary:
+            directory=Path(temporary);store=PickerSettings(directory/'settings.json')
+            request=directory/'request.json';output=directory/'result.json'
+            request.write_text(json.dumps({'id':'file-fixture','method':'config.set',
+                'params':{'cdpEndpoint':'http://localhost:19555/'}}),encoding='utf-8')
+            before=request.read_bytes()
+            with patch.object(app,'PickerSettings',return_value=store), \
+                 patch.object(app.tk,'Tk',side_effect=AssertionError('File API must not construct Tk')):
+                with self.assertRaises(SystemExit) as raised:
+                    app.main(['--picker-request',str(request),'--output',str(output)])
+            self.assertEqual(raised.exception.code,0)
+            result=json.loads(output.read_text(encoding='utf-8'))
+            self.assertEqual(result['id'],'file-fixture');self.assertTrue(result['ok'])
+            self.assertEqual(result['result']['cdpEndpoint'],'http://127.0.0.1:19555')
+            self.assertEqual(request.read_bytes(),before)
+            self.assertEqual(store.load()['cdpEndpoint'],'http://127.0.0.1:19555')
+
+    def test_malformed_file_requests_always_write_safe_bounded_responses(self):
+        with tempfile.TemporaryDirectory(prefix='picker-bad-file-api-') as temporary:
+            directory=Path(temporary);store=PickerSettings(directory/'settings.json')
+            request=directory/'request.json';output=directory/'result.json'
+            samples=[b'{PRIVATE_SENTINEL',b'\xff',b'{"method":"config.get","method":"config.set"}',
+                     b'{"id":NaN,"method":"config.get"}',b' ' * 65537]
+            for sample in samples:
+                with self.subTest(sample=sample[:30]):
+                    request.write_bytes(sample)
+                    with patch.object(app,'PickerSettings',return_value=store), \
+                         patch.object(app.tk,'Tk',side_effect=AssertionError('Invalid file API must not construct Tk')):
+                        with self.assertRaises(SystemExit) as raised:
+                            app.main(['--picker-request',str(request),'--output',str(output)])
+                    self.assertEqual(raised.exception.code,2)
+                    text=output.read_text(encoding='utf-8');result=json.loads(text)
+                    self.assertFalse(result['ok']);self.assertIn('error',result)
+                    self.assertNotIn('PRIVATE_SENTINEL',text)
+                    self.assertLess(len(output.read_bytes()),262144)
+                    self.assertEqual(request.read_bytes(),sample)
+            self.assertFalse(store.path.exists())
+
+    def test_file_picker_request_failure_is_structured_and_does_not_echo_exception(self):
+        import picker_cli
+        with tempfile.TemporaryDirectory(prefix='picker-file-failure-') as temporary:
+            directory=Path(temporary);request=directory/'request.json';output=directory/'result.json'
+            request.write_text('{"id":9,"method":"config.get"}',encoding='utf-8')
+            with patch.object(picker_cli,'dispatch',side_effect=RuntimeError('PRIVATE_SENTINEL')), \
+                 patch.object(app.tk,'Tk',side_effect=AssertionError('Failure must not construct Tk')):
+                result=app._run_picker_request(request,output)
+            self.assertFalse(result['ok']);self.assertEqual(result['error']['code'],'internal-error')
+            self.assertNotIn('PRIVATE_SENTINEL',output.read_text(encoding='utf-8'))
+
+    def test_file_api_rejects_missing_output_same_file_and_conflicting_modes(self):
+        with tempfile.TemporaryDirectory(prefix='picker-file-args-') as temporary:
+            request=Path(temporary)/'request.json'
+            request.write_text('{"method":"config.get"}',encoding='utf-8');before=request.read_bytes()
+            invalid=[['--picker-request',str(request)],
+                     ['--picker-request',str(request),'--output',str(request)],
+                     ['--picker-request',str(request),'--output',str(request.parent/'out.json'),'--cdp-task',str(request)]]
+            for arguments in invalid:
+                with self.subTest(arguments=arguments),redirect_stderr(io.StringIO()), \
+                     patch.object(app.tk,'Tk',side_effect=AssertionError('Bad file args must not construct Tk')):
+                    with self.assertRaises(SystemExit) as raised:app.main(arguments)
+                self.assertEqual(raised.exception.code,2)
+                self.assertEqual(request.read_bytes(),before)
 
     def test_backend_check_is_headless_writes_json_and_never_creates_the_workspace(self):
         with tempfile.TemporaryDirectory(prefix='picker-backend-check-') as temporary:
@@ -781,11 +857,182 @@ class AppDiagnosticsTests(unittest.TestCase):
                                               'visible': True, 'foreground': False}))
         picker.events.put(('pages', list(picker.pages)))
         picker._drain()
-        self.assertEqual(picker.status.value, notice)
+        self.assertIn(notice,picker.status.value)
+        self.assertIn('实际资料目录与登录账号尚未核对',picker.status.value)
         after = picker._send_state().view()
         for key in ('phase', 'title', 'message', 'completedAt', 'result'):
             self.assertEqual(after[key], before[key])
         self.assertEqual(picker.send_button.options['state'], 'disabled')
+
+    def test_browser_launch_uses_independent_profile_after_workspace_changes(self):
+        picker,workspace=self.model_picker()
+        profile=Path(picker.chrome_profile_path.get())
+        original=picker.workspace_value
+        calls=[]
+        def launch(endpoint,selected_profile,chrome,*,target_id):
+            calls.append((endpoint,selected_profile,chrome,target_id))
+            return {'status':'reused','endpoint':endpoint,'profilePath':None}
+        with patch.object(app,'launch_or_reuse',side_effect=launch):
+            picker.launch_browser()
+            picker._browser_launch_active=False  # Native completion has been received.
+            picker.workspace_value=str(workspace.root/'another-learning-folder')
+            picker.launch_browser()
+        self.assertEqual([call[1] for call in calls],[profile,profile])
+        self.assertEqual([call[3] for call in calls],['fixture-page','fixture-page'])
+        self.assertEqual(picker.chrome_profile_path.get(),str(profile))
+        self.assertFalse(profile.exists())
+        self.assertFalse(picker._settings_store.path.exists(),'Launching must not rewrite settings')
+        picker.workspace_value=original
+
+    def test_selecting_browser_profile_only_sets_path_until_settings_are_saved(self):
+        picker,workspace=self.model_picker()
+        selected=str(workspace.root/'existing-special-browser-data')
+        with patch.object(app.filedialog,'askdirectory',return_value=selected):
+            picker.choose_chrome_profile()
+        self.assertEqual(picker.chrome_profile_path.get(),selected)
+        self.assertFalse(Path(selected).exists())
+        self.assertFalse(picker._settings_store.path.exists())
+        self.assertTrue(picker._persist_settings())
+        self.assertEqual(picker._settings_store.load()['chromeProfileDir'],selected)
+        self.assertFalse(Path(selected).exists())
+
+    def test_invalid_browser_profile_does_not_launch_or_replace_settings(self):
+        picker,workspace=self.model_picker()
+        self.assertTrue(picker._persist_settings())
+        before=picker._settings_store.path.read_bytes()
+        for value in ('','relative-browser-profile'):
+            picker.chrome_profile_path.set(value)
+            with patch.object(app,'launch_or_reuse') as launch:
+                picker.launch_browser()
+            launch.assert_not_called()
+            self.assertFalse(picker._persist_settings())
+            self.assertEqual(picker._settings_store.path.read_bytes(),before)
+
+    def test_refresh_adopts_only_external_browser_fields_and_clears_old_selection(self):
+        picker,workspace=self.model_picker()
+        self.assertTrue(picker._persist_settings())
+        original_workspace=picker.workspace_value
+        selected_model={'providerId':'local-provider','modelId':'local-model'}
+        picker._model_selection=selected_model
+        profile=str(workspace.root/'externally-selected-browser')
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19444',
+            'chromeExe':'C:/External Chrome/chrome.exe','chromeProfileDir':profile})
+        observed=[]
+        picker._refresh_pages_backend=lambda:observed.append((picker.endpoint.get(),list(picker.pages),picker._refresh_selected_id))
+        picker.refresh_pages()
+        self.assertEqual(observed,[('http://127.0.0.1:19444',[],None)])
+        self.assertEqual(picker.chrome_path.get(),'C:/External Chrome/chrome.exe')
+        self.assertEqual(picker.chrome_profile_path.get(),profile)
+        self.assertEqual(picker.workspace_value,original_workspace)
+        self.assertEqual(picker._model_selection,selected_model)
+        self.assertFalse(Path(profile).exists())
+
+    def test_launch_adopts_external_browser_configuration_before_choosing_target(self):
+        picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+        profile=str(workspace.root/'external-profile')
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19445',
+            'chromeExe':'C:/External Chrome/chrome.exe','chromeProfileDir':profile})
+        with patch.object(app,'launch_or_reuse',return_value={'status':'reused'}) as launch:
+            picker.launch_browser()
+        launch.assert_called_once_with('http://127.0.0.1:19445',Path(profile),'C:/External Chrome/chrome.exe',target_id=None)
+
+    def test_external_reload_waits_for_idle_and_preserves_dialog_or_unsaved_edits(self):
+        for guard in ('connected','dialog','editing','sending','refreshing','launching','saving','local-edits'):
+            with self.subTest(guard=guard):
+                picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+                prior=picker.endpoint.get()
+                picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19446'})
+                if guard=='connected':picker.client=SimpleNamespace(connected=True)
+                elif guard=='dialog':picker.settings_window=SimpleNamespace(winfo_exists=lambda:True)
+                elif guard=='editing':picker.editor_window=object()
+                elif guard=='sending':picker.sending=True
+                elif guard=='refreshing':picker._page_refresh_active=True
+                elif guard=='launching':picker._browser_launch_active=True
+                elif guard=='saving':picker._pending_save_count=lambda:1
+                else:picker.chrome_path.set('C:/Unsaved Chrome/chrome.exe')
+                with patch.object(picker._settings_store,'load',wraps=picker._settings_store.load) as load:
+                    self.assertTrue(picker._reload_browser_settings())
+                load.assert_not_called()
+                self.assertEqual(picker.endpoint.get(),prior)
+
+    def test_explicit_endpoint_survives_reload_until_another_endpoint_is_saved(self):
+        picker,workspace=self.model_picker()
+        picker._endpoint_override='http://127.0.0.1:19500';picker.endpoint.set(picker._endpoint_override)
+        self.assertTrue(picker._persist_settings())
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19501'})
+        self.assertTrue(picker._reload_browser_settings())
+        self.assertEqual(picker.endpoint.get(),'http://127.0.0.1:19500')
+        picker.endpoint.set('http://127.0.0.1:19502')
+        self.assertTrue(picker._persist_settings(allow_repair=True))
+        self.assertIsNone(picker._endpoint_override)
+        self.assertEqual(picker._settings_store.load()['cdpEndpoint'],'http://127.0.0.1:19502')
+        self.assertEqual(picker.pages,[],'Saving a different endpoint must discard the old selected tab')
+
+    def test_explicit_settings_save_merges_external_browser_edits_and_rejects_conflicts(self):
+        picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+        picker.settings_window=SimpleNamespace(winfo_exists=lambda:True)
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19503'})
+        picker._model_selection={'providerId':'kept','modelId':'kept'}
+        self.assertTrue(picker._persist_settings(allow_repair=True))
+        self.assertEqual(picker.endpoint.get(),'http://127.0.0.1:19503')
+        self.assertEqual(picker._settings_store.load()['modelSelection'],picker._model_selection)
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19504'})
+        before=picker._settings_store.path.read_bytes()
+        picker.endpoint.set('http://127.0.0.1:19505')
+        self.assertFalse(picker._persist_settings(allow_repair=True))
+        self.assertEqual(picker._settings_store.path.read_bytes(),before)
+        self.assertIn('其他进程修改',picker.status.get())
+
+    def test_connected_repeated_saves_keep_external_browser_settings_until_safe_reload(self):
+        picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+        original=picker.endpoint.get();picker.client=SimpleNamespace(connected=True)
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19506'})
+        for _ in range(2):
+            self.assertTrue(picker._persist_settings())
+            self.assertEqual(picker._settings_store.load()['cdpEndpoint'],'http://127.0.0.1:19506')
+            self.assertEqual(picker.endpoint.get(),original)
+        picker.client=None
+        self.assertTrue(picker._reload_browser_settings())
+        self.assertEqual(picker.endpoint.get(),'http://127.0.0.1:19506')
+
+    def test_explicit_reopen_recovers_external_conflict_but_keeps_edits_if_disk_unchanged(self):
+        picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+        picker.endpoint.set('http://127.0.0.1:19507')
+        self.assertTrue(picker._reload_browser_settings(prefer_disk=True))
+        self.assertEqual(picker.endpoint.get(),'http://127.0.0.1:19507')
+        picker._settings_store.patch_browser({'cdpEndpoint':'http://127.0.0.1:19508'})
+        self.assertTrue(picker._reload_browser_settings(prefer_disk=True))
+        self.assertEqual(picker.endpoint.get(),'http://127.0.0.1:19508')
+        picker.endpoint.set('http://127.0.0.1:19509')
+        self.assertTrue(picker._persist_settings(allow_repair=True))
+        self.assertEqual(picker._settings_store.load()['cdpEndpoint'],'http://127.0.0.1:19509')
+
+    def test_external_corruption_is_preserved_and_valid_replacement_recovers(self):
+        picker,workspace=self.model_picker();self.assertTrue(picker._persist_settings())
+        valid=picker._settings_store.path.read_bytes()
+        picker._settings_store.path.write_text('{broken',encoding='utf-8')
+        self.assertFalse(picker._reload_browser_settings())
+        self.assertTrue(picker._settings_load_failed)
+        self.assertEqual(picker._settings_store.path.read_text(encoding='utf-8'),'{broken')
+        picker._settings_store.path.write_bytes(valid)
+        self.assertTrue(picker._reload_browser_settings())
+        self.assertFalse(picker._settings_load_failed)
+
+    def test_stale_refresh_result_cannot_restore_an_old_endpoint_selection(self):
+        picker,workspace=self.prepared_sender()
+        before=list(picker.pages)
+        picker.events.put(('pages-result',{'endpoint':'http://127.0.0.1:1',
+            'pages':[{'id':'wrong','url':'https://example.test/wrong'}]}))
+        picker._drain()
+        self.assertEqual(picker.pages,before)
+
+    def test_refresh_constructor_failure_still_releases_refresh_guard(self):
+        picker,workspace=self.model_picker()
+        with patch.object(app,'CDPClient',side_effect=ValueError('fixture endpoint invalid')):
+            with self.assertRaisesRegex(RuntimeError,'尚未找到'):
+                app.PickerApp._refresh_pages_backend(picker)
+        picker._drain()
+        self.assertFalse(picker._page_refresh_active)
 
     def test_error_before_export_finished_keeps_the_actual_failure_classification(self):
         for uncertain, expected in ((False, 'failed'), (True, 'unknown')):
@@ -902,6 +1149,22 @@ class AppDiagnosticsTests(unittest.TestCase):
         picker._controls()
         self.assertEqual(picker.send_button.options['state'], 'normal')
 
+    def test_two_phase_plan_has_a_new_ui_dedup_identity(self):
+        picker, _ = self.prepared_sender()
+        with patch.object(app.json, 'dumps', wraps=json.dumps) as serialize:
+            current = picker._page_revision()
+        identity = serialize.call_args.args[0]
+        self.assertEqual(identity['taskIntent']['learningPlan'], 'frontend-then-backend-v1')
+        identity['taskIntent'].pop('learningPlan')
+        old = hashlib.sha256(json.dumps(identity, sort_keys=True,
+                                       ensure_ascii=False).encode('utf-8')).hexdigest()
+        picker._send_state().begin(old)
+        picker._send_state().complete({'status': 'registered', 'indexRegistered': True,
+                                       'sessionId': 'sess_previous_learning_fixture'})
+        self.assertNotEqual(current, old)
+        self.assertTrue(picker._send_state().can_send(current))
+        self.assertFalse(picker._send_state().can_send(old))
+
     def test_learning_guard_tracks_query_and_hash_on_the_explicit_target_only(self):
         picker,_=self.prepared_sender()
         original=picker._page_revision()
@@ -946,6 +1209,217 @@ class AppDiagnosticsTests(unittest.TestCase):
         return {"method": "Runtime.bindingCalled", "params": {
             "name": app.BINDING, "payload": json.dumps(payload), "executionContextId": 1,
         }}
+
+    def test_page_stop_rejects_stale_ticket_and_disables_preload(self):
+        picker, _ = self.prepared_sender()
+        client = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        picker.client = client
+        picker.current_target = picker.pages[0]
+        picker.capture_enabled = True
+        picker._capture_mode_lock = threading.Lock()
+        picker._capture_stop_ticket = 'current-ticket'
+        picker.init_script_id = 'preload-id'
+        pending = []
+        picker._background = pending.append
+
+        def stop_event(ticket):
+            return {'method': 'Runtime.bindingCalled', 'params': {
+                'name': app.STOP_BINDING, 'payload': json.dumps({'schemaVersion': 1,
+                    'source': 'banner', 'reason': 'user-stop', 'ticket': ticket}),
+            }}
+
+        picker._handle_cdp(stop_event('stale-ticket'))
+        self.assertFalse(pending)
+        picker._handle_cdp(stop_event('current-ticket'))
+        picker._handle_cdp(stop_event('current-ticket'))
+        picker.connect_and_capture()
+        self.assertEqual(len(pending), 1)
+        pending.pop()()
+        picker._drain()
+        self.assertTrue(picker._page_stop_pending)
+        self.assertEqual(picker.page_combo.options['state'], 'disabled')
+        self.assertEqual(len(pending), 1)
+        pending.pop()()
+        picker._drain()
+
+        self.assertFalse(picker.capture_enabled)
+        self.assertFalse(picker._page_stop_pending)
+        self.assertIsNone(picker.client)
+        self.assertIsNone(picker.init_script_id)
+        self.assertIn('Chrome 与标签页保持原样', picker.status.get())
+        self.assertEqual(picker.connect_button.options['state'], 'normal')
+        self.assertEqual(picker.page_combo.options['state'], 'readonly')
+        self.assertEqual(client.call.call_args_list, [
+            call('Page.removeScriptToEvaluateOnNewDocument', {'identifier': 'preload-id'}),
+            call('Runtime.evaluate', {'expression': app.DISABLE_PICKER, 'returnByValue': True}),
+            call('Runtime.evaluate', {'expression': app.DISABLE_PICKER, 'returnByValue': True}, timeout=2),
+        ])
+        client.close.assert_called_once_with()
+
+    def test_page_stop_waits_for_admitted_annotation_then_detaches_and_unlocks_page_choice(self):
+        picker, workspace = self.prepared_sender()
+        client = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        picker.client = client
+        picker.current_target = picker.pages[0]
+        picker.capture_enabled = True
+        picker._capture_mode_lock = threading.Lock()
+        picker._capture_stop_ticket = 'stop-with-save'
+        picker.init_script_id = 'preload-id'
+        workers = []
+        picker._background = workers.append
+        generation = picker.connection_generation
+        card = {'captureId': 'cap-in-flight', 'page': {'url': picker.pages[0]['url']},
+                'control': {'tagName': 'button'}, 'annotation': {'description': 'An admitted annotation'}}
+        picker._event(self.binding(card), generation)
+        _, (_, admitted) = picker.events.get_nowait()
+        self.assertEqual(picker._pending_save_count(), 1)
+        request = {'schemaVersion': 1, 'source': 'banner', 'reason': 'user-stop', 'ticket': 'stop-with-save'}
+        picker._stop_capture_from_banner(json.dumps(request))
+        workers.pop(0)()
+        picker._drain()
+        self.assertFalse(picker.capture_enabled)
+        self.assertTrue(picker._page_stop_pending)
+        self.assertEqual(picker.connection_generation, generation)
+        self.assertEqual(picker.page_combo.options['state'], 'disabled')
+        self.assertEqual(workers, [])
+        client.close.assert_not_called()
+
+        def save(payload, context):
+            self.assertIs(picker.client, client)
+            self.assertEqual(picker.connection_generation, generation)
+            record = workspace.save_capture(json.loads(payload))
+            picker.events.put(('saved', record))
+
+        picker._save_binding = save
+        picker._handle_cdp(admitted)
+        self.assertEqual(len(workers), 1, 'Accepted save must survive the capture-mode=false acknowledgement')
+        workers.pop(0)()
+        self.assertEqual(picker._pending_save_count(), 0)
+        self.assertIs(picker.client, client)
+        picker._drain()
+        self.assertEqual(len(workers), 1)
+        self.assertEqual(picker.connection_generation, generation + 1)
+        workers.pop(0)()
+        picker._drain()
+        self.assertEqual(workspace.load_capture('cap-in-flight')['annotation']['description'], 'An admitted annotation')
+        self.assertIn('cap-in-flight', picker.records)
+        self.assertIsNone(picker.client)
+        self.assertFalse(picker._page_stop_pending)
+        self.assertEqual(picker.page_combo.options['state'], 'readonly')
+        client.close.assert_called_once_with()
+        self.assertFalse(any(item.args[0] in {'Browser.close', 'Page.close', 'Target.closeTarget'}
+                             for item in client.call.call_args_list))
+
+    def test_route_pause_keeps_connection_and_hidden_notice_cannot_request_detach(self):
+        picker, _ = self.prepared_sender()
+        client = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        picker.client = client
+        picker.current_target = dict(picker.pages[0])
+        picker.current_identity = app.identity(picker.pages[0]['url'])
+        picker.capture_enabled = True
+        picker._capture_mode_lock = threading.Lock()
+        picker._capture_stop_ticket = 'current-ticket'
+        picker.init_script_id = 'preload-id'
+        workers = []
+        picker._background = workers.append
+        picker._stop_capture_from_banner(json.dumps({'schemaVersion': 1, 'source': 'banner',
+            'reason': 'user-hide', 'ticket': 'current-ticket'}))
+        self.assertEqual(workers, [])
+        self.assertTrue(picker.capture_enabled)
+        self.assertEqual(picker._capture_stop_ticket, 'current-ticket')
+        picker._handle_cdp({'method': 'Page.frameNavigated', 'params': {
+            'frame': {'id': 'root', 'url': 'https://example.test/results'}}})
+        self.assertEqual(len(workers), 1)
+        workers.pop(0)()
+        picker._drain()
+        self.assertFalse(picker.capture_enabled)
+        self.assertFalse(getattr(picker, '_page_stop_pending', False))
+        self.assertIs(picker.client, client)
+        self.assertEqual(picker.page_combo.options['state'], 'disabled')
+        client.close.assert_not_called()
+
+    def test_late_page_stop_and_disconnect_receipts_cannot_touch_new_connection(self):
+        picker, _ = self.prepared_sender()
+        old = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        new = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        picker.client = old
+        picker.current_target = picker.pages[0]
+        picker.capture_enabled = True
+        picker._capture_mode_lock = threading.Lock()
+        picker._capture_stop_ticket = 'old-ticket'
+        picker.init_script_id = 'old-preload'
+        workers = []
+        picker._background = workers.append
+        generation = picker.connection_generation
+        picker._stop_capture_from_banner(json.dumps({'schemaVersion': 1, 'source': 'banner',
+            'reason': 'user-stop', 'ticket': 'old-ticket'}))
+        picker.client = new
+        picker.connection_generation += 1
+        picker._page_stop_pending = False
+        picker._capture_stop_ticket = 'new-ticket'
+        picker.init_script_id = 'new-preload'
+        workers.pop(0)()
+        picker.events.put(('disconnected', generation))
+        picker._drain()
+        self.assertIs(picker.client, new)
+        self.assertTrue(picker.capture_enabled)
+        self.assertEqual(picker._capture_stop_ticket, 'new-ticket')
+        self.assertEqual(picker.init_script_id, 'new-preload')
+        self.assertEqual(workers, [])
+        old.call.assert_not_called()
+        new.call.assert_not_called()
+        old.close.assert_not_called()
+        new.close.assert_not_called()
+        self.assertFalse(picker._disconnect_now(expected=(old, generation)))
+        self.assertIs(picker.client, new)
+
+    def test_desktop_disconnect_preserves_pending_saves_then_works_without_page_stop(self):
+        picker, _ = self.prepared_sender()
+        client = SimpleNamespace(connected=True, call=Mock(return_value={}), close=Mock())
+        picker.client = client
+        picker.current_target = picker.pages[0]
+        picker.capture_enabled = True
+        picker._capture_mode_lock = threading.Lock()
+        picker.init_script_id = 'preload-id'
+        workers = []
+        picker._background = workers.append
+        picker._event(self.binding({'captureId': 'cap-pending'}))
+        generation = picker.connection_generation
+        picker.disconnect()
+        self.assertEqual(workers, [])
+        self.assertEqual(picker.connection_generation, generation)
+        client.close.assert_not_called()
+        token = next(iter(picker._pending_saves))
+        picker._finish_pending_save(token)
+        picker.events = queue.Queue()
+        picker.disconnect()
+        self.assertTrue(picker._page_stop_pending)
+        self.assertEqual(picker.page_combo.options['state'], 'disabled')
+        picker.connect_page()
+        self.assertEqual(len(workers), 1, 'A second connection must wait for transport cleanup')
+        workers.pop(0)()
+        picker._drain()
+        self.assertIsNone(picker.client)
+        self.assertFalse(picker.capture_enabled)
+        self.assertEqual(picker.page_combo.options['state'], 'readonly')
+        client.close.assert_called_once_with()
+
+    def test_page_note_changes_revision_and_blocks_stale_send(self):
+        picker, workspace = self.prepared_sender()
+        baseline = picker._page_revision()
+        page = picker.pages[0]['url']
+        picker._page_note = workspace.set_page_note(page, '待核对时使用日期筛选。')
+        self.assertNotEqual(picker._page_revision(), baseline)
+
+        workspace.set_page_note(page, '另一窗口修改了本页说明。')
+        with patch('zcode_handoff.inspect_handoff') as inspect:
+            picker.send_page_to_zcode()
+            picker._drain()
+        inspect.assert_not_called()
+        self.assertEqual(picker.send_feedback.view()['phase'], 'failed')
+        self.assertIn('标注刚有变化', picker.send_feedback.view()['message'])
+        picker._page_note = workspace.set_page_note(page, '')
+        self.assertEqual(picker._page_revision(), baseline)
 
     def test_pending_binding_blocks_send_and_copy_before_tk_queue_is_drained(self):
         picker = self.fake_app()

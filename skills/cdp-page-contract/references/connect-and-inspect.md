@@ -11,20 +11,19 @@
 ```powershell
 $chromeExe = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 $cdpProfile = Join-Path $env:LOCALAPPDATA 'AI-CDP-Demo-Profile'
-& $chromeExe --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--user-data-dir=$cdpProfile" --profile-directory=Default
+& $chromeExe --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--user-data-dir=$cdpProfile"
 ```
 
 Linux 桌面示例：
 
 ```bash
 google-chrome --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port=9222 --user-data-dir="$HOME/.local/share/ai-cdp-demo-profile" \
-  --profile-directory=Default
+  --remote-debugging-port=9222 --user-data-dir="$HOME/.local/share/ai-cdp-demo-profile"
 ```
 
-Chrome 136 起，调试开关需配合非默认数据目录。本人应在这个专用 Chrome 内先登录目标网站，后续 AI 连接同一 Chrome 的同一普通 profile；日常浏览器中已有的登录不会自动转移过来。可在专用 Chrome 的 `chrome://version` 核对 Profile Path，例如固定数据目录下的 `Default` 子目录。不要让两个独立运行的 Chrome 进程同时共用这个数据目录。
+Chrome 136 起，调试开关需配合非默认数据目录。已有采集器设置时沿用其 `chromeProfileDir`，不要套用示例换目录或强制选择 `Default`。本人应在这个专用Chrome内先登录目标网站，后续AI连接同一Chrome的同一普通profile；日常Edge等浏览器中已有登录不会自动转移过来。可在 `chrome://version` 核对实际Profile Path；该路径可能是专用数据根下的 `Default` 或其它profile子目录。不要让两个独立运行的Chrome进程同时共用数据根。
 
-固定数据目录保存 profile 和站点本地数据，包括 Cookie；站点登录状态由浏览器及站点共同管理，不能保证永久有效。Cookie 到期、本人退出或删除站点数据后可能需要重新登录。登录失效时，让本人回到同一个专用 Chrome 重新登录，AI 待页面恢复正确账号/组织后再继续。不要导出 Cookie、token、`storageState` 或把其复制到另一个浏览器；本路线不以接口调用代替网页前端。
+固定数据目录保存 profile 和站点本地数据，包括 Cookie；站点登录状态由浏览器及站点共同管理，不能保证永久有效。Cookie 到期、本人退出或删除站点数据后可能需要重新登录。登录失效时，让本人回到同一个专用 Chrome 重新登录，AI 待页面恢复正确账号/组织后再继续。不要导出 Cookie、token、`storageState` 或把其复制到另一个浏览器；接口复用先验证前端逻辑、参数来源与结果对照，见[接口探索](../../cdp-learn-and-verify/references/learn-network.md)。
 
 端口占用时先辨认使用者，不能直接杀进程。确认监听实际只在 loopback；远程连接通过授权隧道传输。CDP 端口可控制浏览器，应只交给受信任客户端，不能以开放公网端口替代认证。
 

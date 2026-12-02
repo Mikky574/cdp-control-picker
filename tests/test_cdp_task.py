@@ -8,9 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cdp_task import run_task, SCRIPT
+from cdp_network import navigation_url_hash
 from workspace import page_identity
 
 
@@ -104,6 +106,40 @@ class TaskTests(unittest.TestCase):
         self.job_path.write_text(json.dumps(self.job), encoding='utf-8')
         return run_task(self.job_path, self.output, client_factory=self.factory)
 
+    def execute_with_javascript(self):
+        """Evaluate the Python-generated Runtime expression in the fixed Node DOM."""
+        owner = self
+        prefix = '(' + SCRIPT.read_text(encoding='utf-8') + ')('
+        owner.javascript_events = []
+
+        class ExecutingCDP(FakeCDP):
+            def call(self, method, params, timeout=10):
+                expression = params.get('expression', '')
+                if method != 'Runtime.evaluate' or not expression.startswith(prefix):
+                    return super().call(method, params, timeout=timeout)
+                self.calls.append((method, params))
+                owner.javascript_parameters = json.loads(expression[len(prefix):-1])
+                fixture = {'expression': expression,
+                           'url': owner.new_urls.get(self.connected['id'], owner.live_url),
+                           'elements': [{'tagName': 'INPUT', 'attributes': {'id': 'query', 'type': 'search'}},
+                                        {'tagName': 'BUTTON', 'attributes': {'id': 'search'}, 'textContent': 'Search'}]}
+                process = subprocess.run([shutil.which('node'), '-e', NODE_FIXTURE, str(SCRIPT)],
+                                         input=json.dumps(fixture), text=True, capture_output=True, timeout=10)
+                owner.assertEqual(process.returncode, 0, process.stderr)
+                answer = json.loads(process.stdout)
+                owner.javascript_events.extend(answer['events'])
+                return {'result': {'value': answer['result']}}
+
+        def factory(endpoint):
+            self.assertEqual(endpoint, 'http://127.0.0.1:9222')
+            client = ExecutingCDP(owner)
+            owner.clients.append(client)
+            return client
+
+        self.bundle_path.write_text(json.dumps(self.bundle), encoding='utf-8')
+        self.job_path.write_text(json.dumps(self.job), encoding='utf-8')
+        return run_task(self.job_path, self.output, client_factory=factory)
+
     def action(self, action='click', capture='cap-query', **extra):
         self.job.update(operation='act', captureId=capture, action=action, purposeScope='read-only', **extra)
         self.observed = {'status': 'completed', 'actionAttempted': True,
@@ -117,6 +153,97 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(result['page']['url'], 'https://example.test/orders')
         self.assertEqual(result['page']['urlSha256'], self.digest(PAGE))
         self.assertNotIn('DO_NOT_PERSIST', self.output.read_text(encoding='utf-8'))
+
+    def test_network_schema_option_is_explicit_boolean_and_forwarded(self):
+        self.job.update(operation='observe-network', includeResponseSchema='yes')
+        self.assertEqual(self.execute()['error']['code'], 'invalid-observation-schema-option')
+        self.assertEqual(self.clients, [])
+        self.job['includeResponseSchema'] = True
+        self.observed = {'url': PAGE}
+        with patch('cdp_task.observe_network', return_value={'status': 'completed', 'evidence': {
+                'requests': [], 'actionAssociation': 'unverified'}}) as observer:
+            result = self.execute()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual(observer.call_args.kwargs, {'include_response_schema': True, 'include_document': False})
+        self.assertFalse(result['actionAttempted'])
+
+    def test_document_observation_requires_explicit_boolean_before_connecting(self):
+        self.job.update(operation='observe-network', includeDocument='true')
+        self.assertEqual(self.execute()['error']['code'], 'invalid-document-observation-option')
+        self.assertEqual(self.clients, [])
+
+    def test_opt_in_document_observation_accepts_proven_same_origin_navigation_without_url_values(self):
+        start = self.live_url
+        end = 'https://example.test/scholar?q=PRIVATE_NAV_QUERY&start=10#results'
+        self.job.update(operation='observe-network', includeDocument=True)
+
+        def observer(*args, **kwargs):
+            self.assertEqual(args[1], start)
+            self.assertTrue(kwargs['include_document'])
+            self.live_url = end
+            return {'status': 'completed', 'evidence': {'requests': [{
+                'method': 'GET', 'type': 'Document', 'pathTemplate': '/scholar', 'queryKeys': ['q', 'start'],
+                'navigationUrlSha256': navigation_url_hash(end), 'httpStatus': 200, 'finished': True}],
+                'documentObservationRequested': True, 'actionAssociation': 'unverified'}}
+
+        with patch('cdp_task.observe_network', side_effect=observer):
+            result = self.execute()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertFalse(result['actionAttempted'])
+        self.assertEqual(result['page']['url'], 'https://example.test/scholar')
+        self.assertEqual(result['page']['urlSha256'], self.digest(end))
+        navigation = result['evidence']['navigation']
+        self.assertEqual(navigation['start'], {'url': 'https://example.test/orders', 'urlSha256': self.digest(start)})
+        self.assertEqual(navigation['end'], {'url': 'https://example.test/scholar', 'urlSha256': self.digest(end)})
+        self.assertTrue(navigation['changed'])
+        self.assertTrue(navigation['sameOrigin'])
+        self.assertTrue(navigation['topFrameVerified'])
+        self.assertNotIn('PRIVATE_NAV', self.output.read_text(encoding='utf-8'))
+        self.assertNotIn('DO_NOT_PERSIST', self.output.read_text(encoding='utf-8'))
+
+    def test_document_observation_rejects_foreign_unobserved_unfinished_or_mismatched_navigation(self):
+        start = self.live_url
+        good_end = 'https://example.test/scholar?q=PRIVATE_QUERY'
+        cases = [
+            ('https://other.test/scholar?q=PRIVATE_QUERY', True, True, None, 'document-origin-mismatch'),
+            (good_end, False, True, None, 'document-navigation-unverified'),
+            (good_end, True, False, None, 'document-navigation-unverified'),
+            (good_end, True, True, 'https://example.test/different', 'document-navigation-unverified'),
+            (start + '-only-hash-change', False, True, None, 'document-navigation-unverified'),
+        ]
+        for end, has_document, finished, request_url, code in cases:
+            with self.subTest(code=code, end=end):
+                self.live_url = start
+                self.job.update(operation='observe-network', includeDocument=True)
+                documents = ([{'method': 'GET', 'type': 'Document', 'finished': finished,
+                               'navigationUrlSha256': navigation_url_hash(request_url or end)}] if has_document else [])
+
+                def observer(*args, **kwargs):
+                    self.live_url = end
+                    return {'status': 'completed', 'evidence': {'requests': documents}}
+
+                with patch('cdp_task.observe_network', side_effect=observer):
+                    result = self.execute()
+                self.assertEqual(result['status'], 'blocked', result)
+                self.assertEqual(result['error']['code'], code)
+                self.assertNotIn('evidence', result)
+                self.assertFalse(result['actionAttempted'])
+                self.assertNotIn('PRIVATE_QUERY', json.dumps(result))
+
+    def test_document_opt_in_does_not_relax_initial_url_or_default_no_navigation_policy(self):
+        self.job.update(operation='observe-network', includeDocument=True)
+        self.live_url = 'https://example.test/other-before-start'
+        with patch('cdp_task.observe_network') as observer:
+            result = self.execute()
+        self.assertEqual(result['error']['code'], 'page-changed')
+        observer.assert_not_called()
+        self.live_url = PAGE
+        self.job.pop('includeDocument')
+        self.observed = {'url': 'https://example.test/scholar?q=PRIVATE_QUERY'}
+        with patch('cdp_task.observe_network', return_value={'status': 'completed', 'evidence': {'requests': []}}):
+            result = self.execute()
+        self.assertEqual(result['error']['code'], 'page-changed')
+        self.assertNotIn('evidence', result)
 
     def test_ensure_reopens_known_address_and_reuses_only_its_binding(self):
         url = self.bundle['page']['url']
@@ -194,6 +321,121 @@ class TaskTests(unittest.TestCase):
                 self.assertIsNone(self.clients[-1].connected)
                 self.assertEqual(self.clients[-1].calls, [])
                 self.assertTrue(self.clients[-1].closed)
+
+    def test_sample_discovery_uses_existing_exact_target_and_forwards_only_selected_sample_and_region(self):
+        self.bundle['captures'][0]['capture']['annotation']['description'] = 'OTHER_CAPTURE_PRIVATE_DATA'
+        self.job.update(operation='discover-controls', captureId='cap-query', regionSelector='  #results  ',
+                        action='click', value='DO_NOT_FORWARD_ACTION_VALUE', expression='DO_NOT_FORWARD_SCRIPT')
+        self.observed = {'status': 'completed', 'actionAttempted': False, 'controls': [],
+                         'sampleCaptureId': 'cap-query', 'regionSelector': '#results', 'truncated': False}
+        result = self.execute()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertFalse(result['actionAttempted'])
+        self.assertEqual(self.clients[0].connected['id'], 'selected-target')
+        expression = self.clients[0].calls[-1][1]['expression']
+        parameters = json.loads(expression[expression.rfind(')(') + 2:-1])
+        self.assertEqual(set(parameters), {'operation', 'expectedLiveUrl', 'captures', 'captureId', 'regionSelector'})
+        self.assertEqual(parameters['captures'], [self.bundle['captures'][1]])
+        self.assertEqual(parameters['captureId'], 'cap-query')
+        self.assertEqual(parameters['regionSelector'], '#results')
+        self.assertNotIn('OTHER_CAPTURE_PRIVATE_DATA', expression)
+        self.assertNotIn('DO_NOT_FORWARD', expression)
+        self.assertFalse((self.learning / '.executions').exists())
+        self.assertFalse((self.learning / '.research').exists())
+        self.assertEqual(self.new_urls, {})
+        self.assertTrue(self.clients[0].closed)
+
+    def test_sample_discovery_rejects_partial_invalid_or_mixed_scope_before_connecting(self):
+        base = {'operation': 'discover-controls', 'captureId': 'cap-query', 'regionSelector': '#results'}
+        cases = [({'regionSelector': None}, 'invalid-discovery-scope'),
+                 ({'regionSelector': []}, 'invalid-discovery-scope'),
+                 ({'regionSelector': ''}, 'invalid-discovery-scope'),
+                 ({'regionSelector': ' \t '}, 'invalid-discovery-scope'),
+                 ({'regionSelector': '#results\nbutton'}, 'invalid-discovery-scope'),
+                 ({'regionSelector': '#' + 'x' * 512}, 'invalid-discovery-scope'),
+                 ({'regionSelector': '\ud800'}, 'invalid-discovery-scope'),
+                 ({'captureId': None}, 'capture-not-found'),
+                 ({'captureId': []}, 'capture-not-found'),
+                 ({'captureId': 'cap-missing'}, 'capture-not-found'),
+                 ({'captureId': 'x' * 81}, 'capture-not-found'),
+                 ({'researchId': 'same-page'}, 'invalid-discovery-scope'),
+                 ({'researchUrl': 'https://example.test/orders'}, 'invalid-discovery-scope')]
+        for changes, code in cases:
+            with self.subTest(code=code, keys=list(changes)):
+                self.job = {'schemaVersion': 1, 'bundlePath': str(self.bundle_path), **base, **changes}
+                result = self.execute()
+                self.assertEqual(result['status'], 'blocked', result)
+                self.assertEqual(result['error']['code'], code)
+                self.assertFalse(result['actionAttempted'])
+                self.assertEqual(self.clients, [])
+        for only in ({'captureId': 'cap-query'}, {'regionSelector': '#results'}):
+            self.job = {'schemaVersion': 1, 'bundlePath': str(self.bundle_path), 'operation': 'discover-controls', **only}
+            self.assertEqual(self.execute()['error']['code'], 'invalid-discovery-scope')
+            self.assertEqual(self.clients, [])
+        self.job = {'schemaVersion': 1, 'bundlePath': str(self.bundle_path), 'operation': 'discover-controls'}
+        self.assertEqual(self.execute()['error']['code'], 'research-id-needed')
+        self.assertEqual(self.clients, [])
+
+    def test_sample_discovery_forwards_optional_trimmed_peer_selector_only_in_sample_mode(self):
+        self.job.update(operation='discover-controls', captureId='cap-query', regionSelector='#results',
+                        peerSelector='  h3 a.result-title  ')
+        result = self.execute()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertFalse(result['actionAttempted'])
+        expression = self.clients[-1].calls[-1][1]['expression']
+        parameters = json.loads(expression[expression.rfind(')(') + 2:-1])
+        self.assertEqual(parameters['peerSelector'], 'h3 a.result-title')
+        self.assertEqual(parameters['regionSelector'], '#results')
+        self.assertEqual(parameters['captures'], [self.bundle['captures'][1]])
+        self.assertFalse((self.learning / '.executions').exists())
+        self.assertEqual(self.new_urls, {})
+
+    def test_sample_peer_selector_rejects_invalid_values_and_missing_sample_scope_before_connecting(self):
+        base = {'schemaVersion': 1, 'bundlePath': str(self.bundle_path), 'operation': 'discover-controls'}
+        for peer in (None, [], True, '', ' ', 'h3\na', 'h3 a\x7f', '#' + 'x' * 512, '\ud800'):
+            with self.subTest(peer_type=type(peer).__name__):
+                self.job = {**base, 'captureId': 'cap-query', 'regionSelector': '#results', 'peerSelector': peer}
+                result = self.execute()
+                self.assertEqual(result['error']['code'], 'invalid-discovery-scope')
+                self.assertFalse(result['actionAttempted'])
+                self.assertEqual(self.clients, [])
+        for missing in ({}, {'captureId': 'cap-query'}, {'regionSelector': '#results'}, {'researchId': 'existing'}):
+            with self.subTest(missing=missing):
+                self.job = {**base, **missing, 'peerSelector': 'h3 a'}
+                self.assertEqual(self.execute()['error']['code'], 'invalid-discovery-scope')
+                self.assertEqual(self.clients, [])
+
+    def test_sample_discovery_keeps_url_hash_and_path_guards_and_does_not_restore_missing_tab(self):
+        self.job.update(operation='discover-controls', captureId='cap-query', regionSelector='#results')
+        self.live_url = PAGE + '-changed'
+        self.assertEqual(self.execute()['error']['code'], 'page-changed')
+        self.assertEqual(len(self.clients[-1].calls), 1)
+        self.job['expectedUrlHash'] = self.digest(self.live_url)
+        self.assertEqual(self.execute()['status'], 'completed')
+        self.live_url = 'https://example.test/another-path?q=fixture'
+        self.job['expectedUrlHash'] = self.digest(self.live_url)
+        self.assertEqual(self.execute()['error']['code'], 'page-changed')
+        self.assertEqual(len(self.clients[-1].calls), 1)
+        self.live_url = PAGE
+        self.job.pop('expectedUrlHash')
+        self.bundle['taskIntent']['actionPolicy'] = 'infer-from-purpose'
+        self.pages = [self.pages[0]]
+        result = self.execute()
+        self.assertEqual(result['error']['code'], 'target-not-found')
+        self.assertEqual(self.clients[-1].calls, [])
+        self.assertEqual(self.new_urls, {})
+
+    def test_sample_discovery_propagates_scope_failures_without_action_attempts_or_journal(self):
+        self.job.update(operation='discover-controls', captureId='cap-query', regionSelector='#results')
+        for code in ('discovery-region-not-unique', 'sample-not-located', 'sample-outside-region'):
+            with self.subTest(code=code):
+                self.observed = {'status': 'blocked', 'actionAttempted': False,
+                                 'error': {'code': code, 'message': 'Fixture scope failure'}}
+                result = self.execute()
+                self.assertEqual(result['error']['code'], code)
+                self.assertFalse(result['actionAttempted'])
+                self.assertFalse((self.learning / '.executions').exists())
+                self.assertEqual(self.new_urls, {})
 
     def test_url_route_change_blocks_action_and_explicit_fingerprint_allows_read(self):
         self.live_url = PAGE.replace('#list', '#another')
@@ -372,6 +614,53 @@ print(json.dumps(run_task(sys.argv[1],sys.argv[2],client_factory=Client)))
         self.assertEqual(len(self.clients), 2)
         self.assertFalse((self.learning / '.executions').exists())
 
+    @unittest.skipUnless(shutil.which('node'), 'Local Node runtime unavailable for wrapper integration fixture')
+    def test_python_wrapper_without_capture_id_inspects_all_cards_in_actual_javascript(self):
+        result = self.execute_with_javascript()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertNotIn('captureId', self.javascript_parameters)
+        self.assertEqual([item['captureId'] for item in result['controls']], ['cap-input', 'cap-query'])
+        self.assertTrue(all(item['status'] == 'located' for item in result['controls']))
+        self.assertFalse(result['actionAttempted'])
+        self.assertEqual(self.javascript_events, [])
+        self.assertFalse((self.learning / '.executions').exists())
+
+    @unittest.skipUnless(shutil.which('node'), 'Local Node runtime unavailable for wrapper integration fixture')
+    def test_python_wrapper_without_capture_id_keeps_legacy_research_discovery(self):
+        self.job.update(operation='ensure-page', researchId='results', researchUrl='https://example.test/results')
+        self.assertEqual(self.execute()['status'], 'completed')
+        created = dict(self.new_urls)
+        self.job.pop('researchUrl')
+        self.job['operation'] = 'discover-controls'
+        result = self.execute_with_javascript()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertNotIn('captureId', self.javascript_parameters)
+        self.assertNotIn('sampleCaptureId', result)
+        self.assertEqual(len(result['controls']), 2)
+        self.assertEqual(result['researchId'], 'results')
+        self.assertEqual(result['page']['path'], '/results')
+        self.assertEqual(self.new_urls, created)
+        self.assertFalse(result['actionAttempted'])
+        self.assertEqual(self.javascript_events, [])
+
+    @unittest.skipUnless(shutil.which('node'), 'Local Node runtime unavailable for wrapper integration fixture')
+    def test_python_wrapper_preserves_explicit_invalid_capture_id_errors_and_valid_single_inspect(self):
+        for capture_id in (None, '', 'cap-missing'):
+            with self.subTest(capture_id=capture_id):
+                self.job['captureId'] = capture_id
+                result = self.execute_with_javascript()
+                self.assertEqual(result['status'], 'blocked', result)
+                self.assertEqual(result['error']['code'], 'capture-not-found')
+                self.assertIn('captureId', self.javascript_parameters)
+                self.assertEqual(self.javascript_parameters['captureId'], capture_id)
+                self.assertFalse(result['actionAttempted'])
+                self.assertEqual(self.javascript_events, [])
+        self.job['captureId'] = 'cap-query'
+        result = self.execute_with_javascript()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual([item['captureId'] for item in result['controls']], ['cap-query'])
+        self.assertEqual(self.javascript_events, [])
+
     def test_invalid_locator_or_multi_match_receipts_remain_blocked_no_attempt(self):
         self.action()
         self.observed = {'status': 'blocked', 'actionAttempted': False,
@@ -412,10 +701,10 @@ const fs = require('fs'), vm = require('vm');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const events = [];
 class Base {
- constructor(spec) { Object.assign(this, {labels:[],readOnly:false,checked:false,textContent:'Query'}, spec); this.tagName=this.tagName||'BUTTON';this.attributes=this.attributes||{};this.type=this.attributes.type||'text';this._value=this.initialValue||''; }
+ constructor(spec) { Object.assign(this, {labels:[],readOnly:false,checked:false,textContent:'Query'}, spec); this.tagName=this.tagName||'BUTTON';this.attributes=this.attributes||{};this.type=this.attributes.type||'text';this._value=this.initialValue||'';this.parentElement=spec.parent?new Base(spec.parent):null; }
  getAttribute(key){return this.attributes[key]||null;} hasAttribute(key){return key in this.attributes;}
  getBoundingClientRect(){return {width:this.hidden?0:100,height:20};}
- closest(selector){if(selector==='form')return null;return selector.split(',').some(part=>part.toLowerCase()===this.tagName.toLowerCase()||part==='[hidden]'&&this.hidden)?this:null;}
+ closest(selector){if(selector==='form')return null;const attribute=selector.match(/^\[([\w-]+)="([^"\\]*)"\]$/);if(attribute){for(let element=this;element;element=element.parentElement)if(element.getAttribute(attribute[1])===attribute[2])return element;return null;}return selector.split(',').some(part=>part.toLowerCase()===this.tagName.toLowerCase()||part==='[hidden]'&&this.hidden)?this:null;}
  matches(selector){return selector.split(',').some(part=>part===':disabled'?Boolean(this.disabled):part==='[contenteditable]'?false:part==='input[type="checkbox"]'?this.tagName==='INPUT'&&this.type==='checkbox':part==='input[type="radio"]'?this.tagName==='INPUT'&&this.type==='radio':part.toLowerCase()===this.tagName.toLowerCase());}
  dispatchEvent(event){events.push(event.type);return true;}
  click(){events.push('click');if(this.type==='checkbox')this.checked=!this.checked;}
@@ -425,10 +714,10 @@ class Area extends Input {} Object.defineProperty(Area.prototype,'value',Object.
 class Select extends Input {} Object.defineProperty(Select.prototype,'value',Object.getOwnPropertyDescriptor(Input.prototype,'value'));
 const specs=input.elements||[{tagName:'BUTTON',attributes:{id:'query'}}];
 const elements=specs.map(spec=>new ({INPUT:Input,TEXTAREA:Area,SELECT:Select}[spec.tagName]||Base)(spec));
-const document={title:'Fixture',body:{},getElementById(id){return elements.find(element=>element.attributes.id===id)||null;},querySelectorAll(selector){if(selector==='[[')throw Error('invalid css');if(selector==='button,a,input,textarea,select,[role]')return elements;if(selector[0]==='#')return elements.filter(element=>element.attributes.id===selector.slice(1));if(selector==='button')return elements.filter(element=>element.tagName==='BUTTON');return [];},createTreeWalker(){const nodes=(input.textNodes||[]).map(spec=>({textContent:spec.text,parentElement:new Base({tagName:spec.tagName||'P',hidden:spec.hidden,attributes:{}})}));let index=-1;return{currentNode:null,nextNode(){this.currentNode=nodes[++index];return Boolean(this.currentNode)}};}};
+const document={title:'Fixture',body:{},getElementById(id){return elements.find(element=>element.attributes.id===id)||null;},querySelectorAll(selector){if(selector==='[[')throw Error('invalid css');if(input.selectorMatches&&Object.hasOwn(input.selectorMatches,selector))return input.selectorMatches[selector].map(index=>elements[index]);if(selector==='button,a,input,textarea,select,[role]')return elements;if(selector[0]==='#')return elements.filter(element=>element.attributes.id===selector.slice(1));if(/^[a-z]+$/.test(selector))return elements.filter(element=>element.tagName.toLowerCase()===selector);return [];},createTreeWalker(){const nodes=(input.textNodes||[]).map(spec=>({textContent:spec.text,parentElement:new Base({tagName:spec.tagName||'P',hidden:spec.hidden,attributes:{}})}));let index=-1;return{currentNode:null,nextNode(){this.currentNode=nodes[++index];return Boolean(this.currentNode)}};}};
 const location={href:input.url||'https://example.test/orders'};
 const context={document,location,NodeFilter:{SHOW_TEXT:4},HTMLInputElement:Input,HTMLTextAreaElement:Area,HTMLSelectElement:Select,Event:class{constructor(type){this.type=type;}},getComputedStyle(){return{display:'block',visibility:'visible',opacity:'1'}}};
-const result=vm.runInNewContext('('+fs.readFileSync(process.argv[1],'utf8')+')('+JSON.stringify(input.task)+')',context);
+const result=vm.runInNewContext(input.expression||'('+fs.readFileSync(process.argv[1],'utf8')+')('+JSON.stringify(input.task)+')',context);
 delete result._pageLocation;
 process.stdout.write(JSON.stringify({result,events}));
 '''
@@ -436,16 +725,17 @@ process.stdout.write(JSON.stringify({result,events}));
 
 @unittest.skipUnless(shutil.which('node'), 'Local Node runtime unavailable for fixed DOM fixture')
 class ScriptTests(unittest.TestCase):
-    def execute(self, action=None, elements=None, selectors=None, text_nodes=None, annotation=None, **extra):
+    def execute(self, action=None, elements=None, selectors=None, text_nodes=None, annotation=None, control=None, selector_matches=None, **extra):
         task = {'operation': 'act' if action else 'inspect', 'expectedLiveUrl': 'https://example.test/orders',
                 'captureId': 'cap-query', 'action': action,
                 'captures': [{'captureId': 'cap-query', 'capture': {
-                    'control': {'locatorCandidates': [], 'selectors': selectors or [{'strategy': 'css', 'value': '#query'}]},
+                    'control': {'locatorCandidates': [], 'selectors': selectors or [{'strategy': 'css', 'value': '#query'}], **(control or {})},
                     'annotation': ({'allowedActions': ['read', 'click', 'fill', 'select', 'check']}
                                    if annotation is None else annotation)}}], **extra}
         fixture = {'task': task}
         if elements is not None:fixture['elements'] = elements
         if text_nodes is not None:fixture['textNodes'] = text_nodes
+        if selector_matches is not None:fixture['selectorMatches'] = selector_matches
         run = subprocess.run([shutil.which('node'), '-e', NODE_FIXTURE, str(SCRIPT)],
                              input=json.dumps(fixture), text=True, capture_output=True, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -536,6 +826,95 @@ class ScriptTests(unittest.TestCase):
                 receipt = self.execute(selectors=[locator])
                 self.assertEqual(receipt['result']['controls'][0]['status'], 'located')
                 self.assertEqual(receipt['events'], [])
+
+    def test_inspect_with_capture_id_returns_only_that_card_and_rejects_unknown_id(self):
+        captures=[{'captureId':capture_id,'capture':{'control':{'selectors':[{'strategy':'css','value':'#query'}]}}}
+                  for capture_id in ('cap-first','cap-next')]
+        receipt=self.execute(captures=captures,captureId='cap-next')
+        self.assertEqual([item['captureId'] for item in receipt['result']['controls']],['cap-next'])
+        receipt=self.execute(captures=captures,captureId='cap-missing')
+        self.assertEqual(receipt['result']['error']['code'],'capture-not-found')
+        self.assertFalse(receipt['result']['actionAttempted'])
+
+    def test_missing_strong_locator_cannot_degrade_to_a_now_unique_tag(self):
+        receipt=self.execute('click',elements=[{'tagName':'BUTTON','attributes':{'id':'another'}}],
+            control={'tagName':'button'},selectors=[{'strategy':'css','value':'#query'},
+                                                    {'strategy':'css','value':'button'}])
+        self.assertEqual(receipt['result']['status'],'blocked')
+        self.assertEqual(receipt['result']['controls'][0]['status'],'identity-mismatch')
+        self.assertEqual(receipt['events'],[])
+
+    def test_role_scope_is_a_target_range_and_never_searches_other_regions(self):
+        locator={'strategy':'role','role':'link','name':'2','scope':'#pages a'}
+        elements=[{'tagName':'A','textContent':'3','attributes':{'href':'/page3'}},
+                  {'tagName':'A','textContent':'2','attributes':{'href':'/unrelated'}}]
+        receipt=self.execute('click',elements=elements,selectors=[locator],control={'tagName':'a'},
+            selector_matches={'#pages a':[0]})
+        self.assertEqual(receipt['result']['status'],'blocked')
+        self.assertEqual(receipt['events'],[])
+        receipt=self.execute(elements=elements,selectors=[locator],control={'tagName':'a'},
+            selector_matches={'#pages a':[1]})
+        self.assertEqual(receipt['result']['controls'][0]['status'],'located')
+        self.assertEqual(receipt['result']['controls'][0]['locator'],locator)
+        for invalid in ('','[[',None,42):
+            with self.subTest(scope=invalid):
+                receipt=self.execute('click',elements=elements,selectors=[{**locator,'scope':invalid}])
+                self.assertEqual(receipt['result']['status'],'blocked')
+                self.assertEqual(receipt['events'],[])
+
+    def test_legacy_region_range_uses_captured_dom_name_not_human_annotation(self):
+        selector='ul[id="filters"] a'
+        elements=[{'tagName':'A','textContent':'2025以来','attributes':{'href':'/search?year=2025'}},
+                  {'tagName':'A','textContent':'2026以来','attributes':{'href':'/search?year=2026'}}]
+        receipt=self.execute('click',elements=elements,control={'tagName':'a','domNameHint':'2026以来','name':'人写名称'},
+            annotation={'name':'2025以来','allowedActions':['click']},
+            selectors=[{'strategy':'css','value':selector},{'strategy':'css','value':'a'}],
+            selector_matches={selector:[0,1]})
+        self.assertEqual(receipt['result']['status'],'completed')
+        self.assertEqual(receipt['result']['evidence']['control']['locator'],
+            {'strategy':'role','role':'link','name':'2026以来','scope':selector})
+        self.assertEqual(receipt['events'],['click'])
+        for name in ('不存在','重复'):
+            with self.subTest(name=name):
+                fixture=[{**item,'textContent':'重复'} for item in elements]
+                receipt=self.execute('click',elements=fixture,control={'tagName':'a','domNameHint':name},
+                    selectors=[{'strategy':'css','value':selector}],selector_matches={selector:[0,1]})
+                self.assertEqual(receipt['result']['status'],'blocked')
+                self.assertEqual(receipt['events'],[])
+
+    def test_link_identity_rejects_changed_text_even_in_a_reused_id_slot(self):
+        receipt=self.execute('click',elements=[{'tagName':'A','textContent':'结果B','attributes':{'id':'query','href':'/b'}}],
+            control={'tagName':'a','domNameHint':'结果A','name':'结果B'},annotation={'name':'结果B','allowedActions':['click']})
+        self.assertEqual(receipt['result']['status'],'blocked')
+        self.assertEqual(receipt['result']['controls'][0]['status'],'identity-mismatch')
+        self.assertEqual(receipt['events'],[])
+
+    def test_business_scope_cannot_be_lost_even_when_another_strong_locator_matches(self):
+        selector='[data-record-id="A"] a';other='a[data-action="details"]'
+        elements=[{'tagName':'A','textContent':'详情','attributes':{'data-action':'details','href':'/b'},
+                   'parent':{'tagName':'DIV','attributes':{'data-record-id':'B'}}}]
+        receipt=self.execute('click',elements=elements,control={'tagName':'a','domNameHint':'详情'},
+            selectors=[{'strategy':'css','value':selector},{'strategy':'css','value':other}],
+            selector_matches={selector:[],other:[0]})
+        self.assertEqual(receipt['result']['status'],'blocked')
+        self.assertEqual(receipt['events'],[])
+
+    def test_stable_button_and_business_key_allow_changing_display_text(self):
+        receipt=self.execute('click',elements=[{'tagName':'BUTTON','textContent':'查询（12）','attributes':{'id':'query'}}],
+            control={'tagName':'button','domNameHint':'查询（11）'})
+        self.assertEqual(receipt['result']['status'],'completed')
+        elements=[{'tagName':'A','textContent':'新标题','attributes':{'id':'query','href':'/new'},
+                   'parent':{'tagName':'DIV','attributes':{'data-record-id':'A'}}}]
+        receipt=self.execute('click',elements=elements,control={'tagName':'a','domNameHint':'旧标题',
+            'ancestors':[{'tagName':'div','attributes':{'data-record-id':'A'}}]})
+        self.assertEqual(receipt['result']['status'],'completed')
+        self.assertEqual(receipt['events'],['click'])
+
+    def test_stable_link_name_allows_changed_navigation_path_or_query(self):
+        receipt=self.execute('click',elements=[{'tagName':'A','textContent':'下一页','attributes':{'id':'query','href':'/page3?offset=20'}}],
+            control={'tagName':'a','domNameHint':'下一页','attributes':{'href':'https://example.test/page2'}})
+        self.assertEqual(receipt['result']['status'],'completed')
+        self.assertEqual(receipt['events'],['click'])
 
     def test_read_page_is_bounded_and_excludes_input_and_hidden_text(self):
         receipt = self.execute(operation='read-page', text_nodes=[

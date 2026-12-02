@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
-from workspace import Workspace
+from workspace import Workspace, WorkspaceError
 
 
 class Value:
@@ -258,6 +258,107 @@ class AppRecordTests(unittest.TestCase):
         self.assertFalse(self.workspace.page_sequence(self.page)['ordered'])
         self.assertFalse(picker.sequence_ordered.get())
 
+    def test_page_note_is_separate_from_controls_and_follows_only_selected_page(self):
+        picker=self.picker
+        self.workspace.set_page_note(self.page,'查询前核对当前项目。\n结果按订单编号回读。')
+        self.workspace.set_page_note(self.other,'客户页面说明')
+        before=self.workspace.page_sequence(self.page)
+        picker._update_saved_status()
+        self.assertEqual(picker._page_note,'查询前核对当前项目。\n结果按订单编号回读。')
+        self.assertIn('有说明',picker.records_heading.get())
+        self.assertEqual(list(picker.record_list.records),['cap-first','cap-second'])
+        self.assertEqual(self.workspace.page_sequence(self.page),before)
+        picker.page_combo.index=1;picker._update_saved_status()
+        self.assertEqual(picker._page_note,'客户页面说明')
+        self.assertEqual(list(picker.record_list.records),['cap-other'])
+        picker.page_combo.index=-1;picker._update_saved_status()
+        self.assertEqual(picker._page_note,'')
+        self.assertNotIn('有说明',picker.records_heading.get())
+
+    def test_note_save_rechecks_page_workspace_pending_and_external_note_changes(self):
+        picker=self.picker
+        picker._store_page_note(picker._selected_page(),'先核对当前项目。',workspace=self.workspace,expected_note='')
+        self.assertEqual(self.workspace.page_note(self.page),'先核对当前项目。')
+        for state in ('exporting','sending','closing','connecting','pending_count'):
+            with self.subTest(state=state):
+                setattr(picker,state,True)
+                with self.assertRaises(RuntimeError):picker._store_page_note(picker._selected_page(),'不能写入')
+                setattr(picker,state,False)
+        page=picker._selected_page()
+        picker.page_combo.index=1
+        with self.assertRaisesRegex(RuntimeError,'网页或资料目录'):
+            picker._store_page_note(page,'不应写到另一页',workspace=self.workspace)
+        picker.page_combo.index=0
+        other_workspace=Workspace(self.workspace.root/'another-workspace')
+        with self.assertRaisesRegex(RuntimeError,'网页或资料目录'):
+            picker._store_page_note(page,'不应换目录',workspace=other_workspace)
+        with self.assertRaisesRegex(WorkspaceError,'刚有变化'):
+            picker._store_page_note(page,'不能覆盖外部新说明',expected_note='旧说明')
+        self.assertEqual(self.workspace.page_note(self.page),'先核对当前项目。')
+        self.assertEqual(self.workspace.page_note(self.other),'')
+
+    def test_clear_controls_confirms_and_preserves_note_other_page_and_old_bundle(self):
+        picker=self.picker
+        self.workspace.set_page_note(self.page,'本页先核对当前项目。')
+        picker._update_saved_status()
+        exported=self.workspace.export_page_bundle(self.page)
+        snapshot=Path(exported['bundlePath']).read_bytes()
+        with patch.object(app.messagebox,'askyesno',return_value=False) as confirm:
+            picker.clear_page_controls()
+        confirm.assert_called_once()
+        self.assertEqual(len(self.workspace.list_page_captures(self.page)),2)
+        with patch.object(app.messagebox,'askyesno',return_value=True):picker.clear_page_controls()
+        self.assertEqual(self.workspace.list_page_captures(self.page),[])
+        self.assertEqual(picker.record_list.records,{})
+        self.assertEqual(self.workspace.page_note(self.page),'本页先核对当前项目。')
+        self.assertEqual(picker._page_note,'本页先核对当前项目。')
+        self.assertIn('有说明',picker.records_heading.get())
+        self.assertEqual([item['captureId'] for item in self.workspace.list_page_captures(self.other)],['cap-other'])
+        self.assertEqual(set(picker.records),{'cap-other'})
+        self.assertEqual(Path(exported['bundlePath']).read_bytes(),snapshot)
+
+    def test_clear_does_not_delete_when_controls_or_page_change_during_confirmation(self):
+        picker=self.picker
+        def add_capture(*args,**kwargs):
+            self.workspace.save_capture(self.card('cap-new',self.page,'确认期间新标注'))
+            return True
+        with patch.object(app.messagebox,'askyesno',side_effect=add_capture):picker.clear_page_controls()
+        self.assertEqual(len(self.workspace.list_page_captures(self.page)),3)
+        self.assertIn('变化',picker.status.get())
+        def change_page(*args,**kwargs):
+            picker.page_combo.index=1
+            return True
+        with patch.object(app.messagebox,'askyesno',side_effect=change_page):picker.clear_page_controls()
+        self.assertEqual(len(self.workspace.list_page_captures(self.page)),3)
+        self.assertEqual(len(self.workspace.list_page_captures(self.other)),1)
+        self.assertIn('网页或资料目录',picker.status.get())
+
+    def test_remove_note_requires_confirmation_and_keeps_controls(self):
+        picker=self.picker
+        self.workspace.set_page_note(self.page,'保留控件，仅移除说明。');picker._update_saved_status()
+        with patch.object(app.messagebox,'askyesno',return_value=False):picker.remove_page_note()
+        self.assertTrue(self.workspace.page_note(self.page))
+        with patch.object(app.messagebox,'askyesno',return_value=True):picker.remove_page_note()
+        self.assertEqual(self.workspace.page_note(self.page),'')
+        self.assertNotIn('有说明',picker.records_heading.get())
+        self.assertEqual(len(self.workspace.list_page_captures(self.page)),2)
+
+    def test_collect_menu_uses_existing_connection_entry_and_blocks_busy_changes(self):
+        picker=self.picker
+        with patch.object(picker,'connect_and_capture') as connect:
+            picker.collect_page_controls()
+            connect.assert_called_once()
+            picker.capture_enabled=True;picker.collect_page_controls()
+            connect.assert_called_once()
+        picker.capture_enabled=False
+        for state in ('exporting','sending','closing','connecting','pending_count'):
+            with self.subTest(state=state),patch.object(picker,'connect_and_capture') as connect, \
+                    patch.object(app.messagebox,'askyesno') as confirm,patch.object(app.tk,'Toplevel') as editor:
+                setattr(picker,state,True)
+                picker.collect_page_controls();picker.clear_page_controls();picker.remove_page_note();picker.edit_page_note()
+                connect.assert_not_called();confirm.assert_not_called();editor.assert_not_called()
+                setattr(picker,state,False)
+
 
 class HiddenTkRecordTests(unittest.TestCase):
     """Native widgets stay withdrawn; no desktop application is driven."""
@@ -321,6 +422,69 @@ class HiddenTkRecordTests(unittest.TestCase):
             self.picker.record_list.cards[capture_id]['buttons']['edit'].invoke()
         self.root.update_idletasks()
         return self.picker.editor_window
+
+    def open_hidden_note_editor(self):
+        original=app.tk.Toplevel
+        def hidden(*args,**kwargs):
+            window=original(*args,**kwargs);window.withdraw();window.grab_set=lambda:None;return window
+        with patch.object(app.tk,'Toplevel',side_effect=hidden):self.picker.records_add_menu.invoke(0)
+        self.root.update_idletasks()
+        return self.picker.editor_window
+
+    def test_compact_record_menus_note_editor_validation_save_and_cancel(self):
+        picker=self.picker
+        self.assertEqual([picker.records_add_menu.entrycget(index,'label') for index in (0,1)],
+                         ['添加/编辑页面说明','到网页采集控件'])
+        self.assertEqual([picker.records_remove_menu.entrycget(index,'label') for index in (0,1,3)],
+                         ['移除选中控件','清空本页控件','移除页面说明'])
+        self.assertEqual(str(picker.records_remove_menu.entrycget(3,'state')),'disabled')
+        window=self.open_hidden_note_editor()
+        widgets=self.descendants(window)
+        field=next(widget for widget in widgets if isinstance(widget,app.tk.Text))
+        save=next(widget for widget in widgets if isinstance(widget,app.ttk.Button) and widget.cget('text')=='保存说明')
+        cancel=next(widget for widget in widgets if isinstance(widget,app.ttk.Button) and widget.cget('text')=='取消')
+        save.invoke();self.assertIs(picker.editor_window,window)
+        self.assertEqual(self.workspace.page_note(self.page),'')
+        field.insert('1.0','说'*(app.MAX_PAGE_NOTE_BYTES//3+1));save.invoke()
+        self.assertIs(picker.editor_window,window)
+        self.assertEqual(self.workspace.page_note(self.page),'')
+        field.delete('1.0','end');field.insert('1.0','查询前先选项目。\n核对订单编号和结果。')
+        with patch.object(picker,'_background') as background:
+            picker.export_page_task();picker.send_page_to_zcode()
+            background.assert_not_called()
+        save.invoke();self.root.update_idletasks()
+        self.assertIsNone(picker.editor_window)
+        self.assertEqual(self.workspace.page_note(self.page),'查询前先选项目。\n核对订单编号和结果。')
+        self.assertIn('有说明',picker.records_heading.get())
+        self.assertEqual(str(picker.records_remove_menu.entrycget(3,'state')),'normal')
+        self.assertEqual(tuple(picker.record_list.cards),('cap-first','cap-second'))
+        window=self.open_hidden_note_editor()
+        widgets=self.descendants(window)
+        field=next(widget for widget in widgets if isinstance(widget,app.tk.Text))
+        field.delete('1.0','end');field.insert('1.0','这次取消')
+        next(widget for widget in widgets if isinstance(widget,app.ttk.Button) and widget.cget('text')=='取消').invoke()
+        self.assertIn('先选项目',self.workspace.page_note(self.page))
+        self.assertEqual(self.root.state(),'withdrawn')
+
+    def test_record_header_menus_follow_busy_state_and_note_without_controls(self):
+        picker=self.picker
+        self.workspace.set_page_note(self.page,'页面整体说明');picker._update_saved_status()
+        for state in ('sending','exporting','closing','connecting'):
+            setattr(picker,state,True);picker._controls()
+            self.assertTrue(picker.records_add_button.instate(('disabled',)))
+            self.assertTrue(picker.records_remove_button.instate(('disabled',)))
+            for index in (0,1):self.assertEqual(str(picker.records_add_menu.entrycget(index,'state')),'disabled')
+            for index in (0,1,3):self.assertEqual(str(picker.records_remove_menu.entrycget(index,'state')),'disabled')
+            setattr(picker,state,False)
+        picker._controls()
+        with patch.object(app.messagebox,'askyesno',return_value=True):picker.records_remove_menu.invoke(1)
+        self.assertFalse(picker.records_remove_button.instate(('disabled',)))
+        self.assertEqual(str(picker.records_remove_menu.entrycget(0,'state')),'disabled')
+        self.assertEqual(str(picker.records_remove_menu.entrycget(1,'state')),'disabled')
+        self.assertEqual(str(picker.records_remove_menu.entrycget(3,'state')),'normal')
+        with patch.object(app.messagebox,'askyesno',return_value=True):picker.records_remove_menu.invoke(3)
+        self.assertTrue(picker.records_remove_button.instate(('disabled',)))
+        self.assertEqual(self.workspace.page_note(self.page),'')
 
     def test_native_cards_editor_save_delete_and_unsaved_editor_barrier(self):
         picker = self.picker
@@ -430,10 +594,13 @@ class HiddenTkRecordTests(unittest.TestCase):
     def test_startup_restores_local_cli_model_and_directory_with_explicit_workspace_priority(self):
         config=Path(self.temporary.name)/'persisted-choice.json'
         saved_workspace=Path(self.temporary.name)/'saved-learning'
+        saved_profile=Path(self.temporary.name)/'fixed-browser-data'
         selected={'providerId':'saved-provider','modelId':'saved-model/with/slashes'}
         from picker_settings import PickerSettings
         PickerSettings(config).save({'schemaVersion':1,'workspaceDir':str(saved_workspace),
-            'zcodeCli':'saved-cli','chromeExe':'','desktopBridgeFile':'','modelSelection':selected})
+            'zcodeCli':'saved-cli','chromeExe':'','chromeProfileDir':str(saved_profile),
+            'desktopBridgeFile':'','modelSelection':selected})
+        before=config.read_bytes()
         for explicit in (None,Path(self.temporary.name)/'explicit-learning'):
             window=app.tk.Toplevel(self.root);window.withdraw()
             window.after=lambda *_args,**_kwargs:None  # No timers beyond this constructor fixture.
@@ -443,11 +610,57 @@ class HiddenTkRecordTests(unittest.TestCase):
                 self.assertEqual(revived.zcode_path.get(),'saved-cli')
                 self.assertEqual(revived._model_selection,selected)
                 self.assertEqual(Path(revived.workspace_value),explicit or saved_workspace)
+                self.assertEqual(Path(revived.chrome_profile_path.get()),saved_profile)
+                self.assertEqual(config.read_bytes(),before,'Existing settings must not be rewritten on startup')
+                self.assertFalse(saved_profile.exists())
                 self.assertEqual(window.state(),'withdrawn')
                 self.assertFalse(revived._model_catalog_active,'Restart must not auto-run the backend')
             finally:
                 if revived:revived.closed=True
                 window.destroy()
+
+    def test_legacy_profile_is_preserved_without_moving_data_or_rewriting_old_settings(self):
+        base=Path(self.temporary.name)
+        legacy_workspace=base/'old-install'/'CDP-Picker-Workspace'
+        legacy_profile=legacy_workspace.parent/'CDP-Chrome-Profile'
+        legacy_profile.mkdir(parents=True)
+        config=base/'old-settings.json'
+        config.write_text(json.dumps({'schemaVersion':1,'workspaceDir':str(base),
+            'chromeExe':'','zcodeCli':'','modelSelection':None}),encoding='utf-8')
+        before=config.read_bytes()
+        window=app.tk.Toplevel(self.root);window.withdraw()
+        window.after=lambda *_args,**_kwargs:None
+        revived=None
+        try:
+            with patch.object(app,'default_workspace',return_value=legacy_workspace):
+                revived=app.PickerApp(window,settings_path=config)
+            self.assertEqual(Path(revived.chrome_profile_path.get()),legacy_profile)
+            self.assertEqual(config.read_bytes(),before)
+            self.assertEqual(list(legacy_profile.iterdir()),[])
+        finally:
+            if revived:revived.closed=True
+            window.destroy()
+
+    def test_settings_exposes_separate_profile_choice_and_freezes_it_while_connected(self):
+        picker=self.picker
+        original=app.tk.Toplevel
+        def hidden(*args,**kwargs):
+            window=original(*args,**kwargs);window.withdraw();return window
+        with patch.object(app.tk,'Toplevel',side_effect=hidden):picker.open_settings()
+        widgets=[]
+        def collect(widget):
+            widgets.extend(widget.winfo_children())
+            for child in widget.winfo_children():collect(child)
+        collect(picker.settings_window)
+        profile_entry=next(widget for widget in widgets if isinstance(widget,app.ttk.Entry)
+            and str(widget.cget('textvariable'))==str(picker.chrome_profile_path))
+        self.assertIn(profile_entry,picker._settings_connection_controls)
+        self.assertEqual(profile_entry.get(),picker.chrome_profile_path.get())
+        picker.client=SimpleNamespace(connected=True)
+        picker._controls()
+        self.assertTrue(profile_entry.instate(('disabled',)))
+        self.assertEqual(picker.settings_window.state(),'withdrawn')
+        picker.client=None
 
     def test_native_order_menu_freeze_and_expand_collapse_layout(self):
         picker = self.picker
@@ -578,6 +791,7 @@ class HiddenTkPaletteDpiTests(unittest.TestCase):
                         card = AppRecordTests.card(capture_id, page, '核对当前订单与客户状态的业务查询按钮名称' * 4)
                         card['annotation']['description'] = '先填入业务编号，再核对本项控件对应的页面位置、用途以及预期结果。' * 30
                         workspace.save_capture(card)
+                    workspace.set_page_note(page,'本页查询前先核对当前项目。')
                     picker.pages = [{'id': 'fixture', 'url': page}]
                     picker.page_combo.configure(values=('虚构订单页',))
                     picker.page_combo.current(0)
@@ -601,7 +815,8 @@ class HiddenTkPaletteDpiTests(unittest.TestCase):
                     self.assertLess(toolbar.winfo_rooty(), picker.page_combo.winfo_rooty())
                     self.assertLess(picker.page_combo.winfo_rooty(), actions.winfo_rooty())
                     for row, buttons in ((toolbar, top_buttons),
-                                         (actions, [picker.connect_button, picker.disconnect_button])):
+                                         (actions, [picker.connect_button, picker.disconnect_button]),
+                                         (picker.records_add_button.master,[picker.records_add_button,picker.records_remove_button,picker.records_toggle])):
                         boxes = []
                         for button in buttons:
                             x = button.winfo_rootx() - row.winfo_rootx()
@@ -619,6 +834,10 @@ class HiddenTkPaletteDpiTests(unittest.TestCase):
                                            and min(left[3], right[3]) > max(left[1], right[1]))
                                 self.assertFalse(overlap, boxes)
                         self.assertLessEqual(row.winfo_rootx() - body.winfo_rootx() + row.winfo_width(), body.winfo_width())
+                    heading=picker.records_heading_label
+                    heading_font=app.tkfont.Font(root=root,font=heading.cget('font'))
+                    self.assertLessEqual(heading_font.measure(picker.records_heading.get())+4,heading.winfo_width())
+                    self.assertIn('有说明',picker.records_heading.get())
                     expanded_height = body.winfo_reqheight()
                     safe_height = root.winfo_screenheight() - picker._dip(90)
                     self.assertLessEqual(expanded_height, safe_height)

@@ -10,22 +10,25 @@
 - 系统无 Chrome 时整包可回退到随附的开源桌面 Chromium，保留上游浏览器目录和许可证。源码和普通便携包保留 Google Chrome 准备入口。浏览器全目录与登录资料分开。绑定本机、原端口占用时显式切换并保存。设置持久化可选的回环 `cdpEndpoint`，旧配置缺省 9222。
 - 学习任务把 `ensure-page` 写为可复用能力入口。仅通过原 CDP 端点恢复同一学习包的已知 HTTP(S) 网址，核对实际页面和路由后绑定。已有原页签时按原身份核对。普通只读查询可以恢复缺失页签，动作仍须已有页签且按原校验及防重规则处理。
 - 采集范围是普通主 frame DOM。右键标注保存控件位置与人的用途；页面包只合并同一 origin/path 的已标注卡，不记录全页面事件。默认采集排列不代表流程；仅“按此顺序操作”启用时把sequence作为用户声明前后，executionValidated=false表示采集时尚未实测；声明顺序本身不是实际执行或成功证据，学习任务依当前意图/策略和真实页面证据推进。
-- 网页的「控件采集模式」提示可拖动和隐藏。隐藏只移开提示，不停止右键采集或关闭标注输入框；网页「停止」和主窗「关闭」负责停用。研究页签以当前学习包和研究编号绑定，原页签保持原样。不同路由发现候选控件后使用该页的实际标注验证动作。
+- 网页悬停显示当前右键将采集的真实DOM边框与层级，可显式切换内外层，不静默提升到外层按钮。预览层不拦截页面命中；右键采集按右键按下时的选择保留目标，可处理网站拦截contextmenu。网页提示可拖动，「隐藏」仅移开提示，保留右键采集和标注输入框；「×」停止采集、恢复网页右键、移除自动注入，等已受理标注保存完成后释放采集连接并解锁选页。主窗「关闭」也可停用与释放连接；两个入口都保留 Chrome 页签。研究页签以当前学习包和研究编号绑定，原页签保持原样。不同路由发现候选控件后使用该页的实际标注验证动作。
 - 标注框使用原生模态弹层，打开时自动聚焦用途字段，保存、取消或停止后交还原页面焦点。保持网页已有的搜索弹窗状态。包含网页先注册的聚焦监听与原生弹窗两种浏览器回归。
 - 本页列表支持行内编辑说明及“⋯”菜单中的删除、上移/下移；移动即启用用户声明次序。编辑界面只提供annotation名称/说明/前置条件/预期结果等，不展示动作勾选；旧allowedActions字段可为兼容保留，人写名称不是AX名称；page/control及定位证据只读。删除只移入本地回收区，旧交接包和已发会话保留快照，不回写或销毁。资料/顺序改动必须随最新包发送并正确参与交接去重。
+- 「本页控件」标题旁的「＋」可打开本页说明或进入网页采集；「−」可移除选中控件、经确认清空本页控件或单独移除页面说明。一页按 origin/path 保存一份纯文字说明，供了解用途和条件；有控件时随学习包的 `pageNote` 交接并参与去重。清空只将当前页控件批量移入本地回收区，保留页面说明和既有快照。
 - 0.3.1新包使用taskIntent.mode=learn-and-verify、actionPolicy=infer-from-purpose。人说明用途、前置和预期，ZCode 结合实际控件推断动作，先 inspect，再自行准备样本、执行、回读、修复和复测。可能改变真实业务状态的步骤转到沙箱、预览或本地虚构页面。报告分别记真实页面与隔离测试结果。旧 allowedActions 仅保留兼容语义，已明确要求的真实业务操作仍按具体任务执行。
 - 旧包无taskIntent或context-only仍只接收资料；旧learn-and-verify包没有actionPolicy时仍按原allowedActions约定。新推断策略只作用于显式新包，不静默升级旧包；意图、策略和连接范围必须进入后台与UI去重身份，不能误命中旧确认回执。交接请求号仅留内部日志/协议 inputId，不拼进给人看的任务正文，不解释成网页DOM id、targetId或ZCode会话ID。
 - 发送给 ZCode 后，任务必须出现在用户指定的可见对话中并能继续。后台 CLI 的独立会话、命令结束或产物存在不能替代该验收；核实实际接入能力，不虚构产品命令或界面行为。
 - 技能以本仓库 `skills/` 中的文件交付，不自动安装进 Agent 用户目录或修改默认模型。工作区中可保存本项目的 durable 技能副本供任务引用。
+- 自由探索与独立服务按 `skills/cdp-service-delivery/SKILL.md` 衔接。探索证据留原包，用户明确要求收敛后才构建独立候选。成品含启动入口、依赖、HTTP 契约和调用 Skill，按绝对服务库 `services/<id>/<version>/` 登记。登记保留旧版本，无自动启动或全局技能安装。调用方从 `registry.json` 找成品入口。服务行为或页面出错时按证据回到探索，复测后发布新版本。
+- 新学习包以learning-input.json提供精简控件、用途和定位候选，完整不可变采集包由运行器读取或按需查证。CDP执行技能独立于学习流程；taskIntent.learningPlan=frontend-then-backend-v1先验证前端逻辑，再关联后台请求、核对参数来源与最小调用。只记录当前结论和新增的发现/修正/复测引用，不重复复制DOM、响应和历史；字段是否必需及动作归属未经验证必须留未知。计划变化参与UI与后台去重，旧包不静默改语义。
 - 不提交 `.local/`、profile、captures、页面包、日志、模型认证、私钥、Cookie、token、EXE 或构建环境。示例使用虚构数据。
 - 默认“桌面接入”用随包“网页能力学习”扩展连接Extension Host，由App owner创建/发送/打开/等待原生会话并广播消息，不直写索引，不让独立CLI冒充GUI。首次sessions.write/sessions.fullAccess必须由用户在ZCode原生界面批准；不代点、不绕过。按能力检查，不按版本号白名单，不自动升级/降级；桥未就绪明确失败。
 - 扩展health返回稳定native workspace（ctx.extension.dataPath/workspace）。资料目录可独立放Documents，也可“使用 ZCode 学习空间”对齐；不同则prompt绝对引用context，不能把资料目录当项目cwd。资料内captures、包内learning、.handoffs与原生SID/operation关联，原生聊天存储仍由ZCode管理。推荐固定集中管理，移动程序、资料和原生项目分别处理，不复制数据库或改路径冒充迁移。
 - 模型目录来自同一ctx.models.list，不临时建session读目录；每次native发送输入传所选精确modelID，属于会话请求覆盖，不改全局provider/模型/凭据。配置只持久非秘密选择。桥发现文件只由本地连接器读取，token不进prompt、文档、日志、部署记录或Git。
-- 本机配置位于%LOCALAPPDATA%/CDP-Control-Picker/settings.json，只存路径和modelSelection{providerId,modelId}或null；坏配置不自动覆盖，须设置“保存并完成”明确确认。资料目录优先当前--workspace、已保存、已有旧目录，最后Documents/CDP-Picker-Learning；“使用 ZCode 学习空间”只显式切换到health目录，不搬旧资料/profile。默认“跟随后端当前模型”，目录只从真实Composer catalog取。
+- 本机配置位于%LOCALAPPDATA%/CDP-Control-Picker/settings.json，只存路径（含独立chromeProfileDir）和modelSelection{providerId,modelId}或null；坏配置不自动覆盖，须设置“保存并完成”明确确认。Chrome资料目录优先已保存、程序旁已有旧专用目录，新用户使用%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data；不复制/搬移旧资料，不强制切换Default子profile，复用CDP不冒称实际资料身份已核对。资料目录优先当前--workspace、已保存、已有旧目录，最后Documents/CDP-Picker-Learning；“使用 ZCode 学习空间”只显式切换到health目录，不搬旧资料/profile。默认“跟随后端当前模型”，目录只从真实Composer catalog取。
 - 原生createSession创建并单次首发，返回真实SID/operation立即持久native-processing，再openSession并wait精确operation；处理中/完成/失败持续保留。会话创建、受理、导航回执、GUI可见与实时广播各自核实，不凭记录已写承诺直播。unknown保留SID/operation查询，不造新会话重发，不用别轮消息代替本轮结果；模型完成但导航未确认仍明确失败，重复只回原回执，不重新首发或擅自重新打开。
 - 部署任务读`skills/cdp-picker-deploy/SKILL.md`与其desktop-connection参考；给人看`docs/deployment.html`。首次设置“安装连接桥”后须在ZCode命令中心“重新加载扩展”一次，再“连接并授权”；不重启App、不代原生授权，日常不重复。外部CLI文件变更不被GUI自动监听，不承诺首次零App配置。下载与依赖核对官方来源及对应commit；不把截图占位伪装真实验收。
 - 独立CLI/app-server stdio、旧索引适配仅保留兼容诊断/历史。CLI留空优先PATH zcode-cli/zcode，再回退捆绑CLI；安全解析shell=False，仅捆绑入口用Electron Node。版本用于记录，--version不识别仍实际检查协议/session/list；不保存异常原始stdout/stderr。该诊断不发模型/建会话/写索引，不能代替原生桌面直播。
 - 仅显式CLI/index兼容路线使用CDP_PICKER_DESKTOP_EXE、CDP_PICKER_DESKTOP_INDEX、CDP_PICKER_CLI_DATABASE等当前进程覆盖，最后一项只供核对不改变CLI写库。按必要字段/约束和真实身份检查，写前备份；只改本工具ownership对应记录，不影响外来任务。默认原生路线不要求用户配置索引路径。
 - 用户保留本工具任务的完全访问授权，模式不扩大业务范围；不改其他项目、Plaza角色或全局模型/认证。恢复保留真实SID与原生项目身份，不新建会话冒充续聊。
 - 源码修改先运行相关纯单元测试与语法检查。GUI、浏览器、冻结 EXE 与模型实测分别报告；自动审批拒绝后不得换入口绕过。新学习链路可在虚构的隔离本地页面进行运行器及后台模型验收，不把本地演示当作用户真实业务已通过；不重启共享Chrome、不擅自测试生产业务写入。
-- 构建使用根目录 `build.py`，打包图标、采集与任务JS、四份技能及无GUI CDP任务入口；采集器自身无需用户另装运行环境，外部CLI依所选发行形态准备。源码与图标入 Git，二进制和便携包进入明确授权的发布流程；不把旧仓发布误报为新仓新版已验证。
+- 构建使用根目录 `build.py`，打包图标、采集与任务JS、skills/中配套技能（含独立CDP执行与分阶段学习）及无GUI CDP任务入口；采集器自身无需用户另装运行环境，外部CLI依所选发行形态准备。源码与图标入 Git，二进制和便携包进入明确授权的发布流程；不把旧仓发布误报为新仓新版已验证。

@@ -5,7 +5,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6fb;color:#192b46;font:16px/1.8 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1100px;margin:auto;padding:48px 28px}h1{font-size:clamp(30px,4vw,44px);line-height:1.3}h2{font-size:24px;margin:0 0 12px}h3{font-size:18px}.lead{max-width:850px;font-size:19px;color:#596c86}p,li{color:#596c86}a{color:#245ac0}section,.note{background:#fff;border:1px solid #dfe6f0;border-radius:16px;padding:24px;margin:22px 0}.head{display:flex;align-items:baseline;gap:12px}.num{flex:none;display:inline-grid;place-items:center;width:34px;height:34px;border-radius:50%;color:#245ac0;background:#eaf1ff;font-weight:700}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.tile{background:#f5f7fa;padding:18px;border-radius:12px}.tile h3{margin:0}.note{border-left:5px solid #d19a37}.good{border-left-color:#168979}.table{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:left;vertical-align:top;padding:12px;border-bottom:1px solid #dfe6f0}th{color:#192b46;background:#f5f7fa}.path{overflow-wrap:anywhere;font-weight:600;color:#245ac0}.placeholder{border:2px dashed #b7c8e3;background:#f5f7fa;border-radius:12px;padding:22px;margin-top:18px}.placeholder strong{color:#4569aa}.placeholder p{font-size:14px;margin:6px 0}.foot{font-size:14px}a:focus-visible{outline:3px solid #168979;outline-offset:4px}@media(max-width:760px){main{padding:26px 16px}section,.note{padding:18px}.grid{grid-template-columns:1fr}}@media print{body{background:white}main{padding:0}.placeholder,section,.note{break-inside:avoid}a{color:inherit}}
 </style></head><body><main>
-<p>CDP CONTROL PICKER · 原生桌面接入说明 · 0.3.1-rc.1 预发布候选（App 0.3.1）</p>
+<p>CDP CONTROL PICKER · 原生桌面接入与当前源码位置设置（App 0.3.1）</p>
 <h1>一个固定学习项目，对话和资料都找得到。</h1>
 <p class="lead">采集器标注网页，ZCode里的“网页能力学习”扩展负责创建原生对话。你在桌面继续同一会话；资料可以集中到学习空间，也可以保存在自己选择的目录。</p>
 <aside class="note"><strong>首次需要三步设置，日常不用反复重启。</strong><p>首次安装流程已实现，源码、HTTP协议联立与成品检查已通过，真实原生安装/授权及GUI留待目标机验收。按下方按钮与命令中心操作，不把旧CLI结果说成原生桌面已通过。版本不作白名单，缺能力明确提示，不自动升级ZCode。</p></aside>
@@ -19,17 +19,20 @@
 <tr><td>资料目录</td><td>控件标注、发送快照、每包的学习结果、本地交接与日志</td><td>可自行选择；切换不会自动搬旧资料。</td></tr>
 <tr><td>ZCode学习项目</td><td>原生对话使用的固定项目身份与工作目录</td><td>由扩展报告；资料另放时，两者不是同一目录。</td></tr>
 <tr><td>本次页面包</td><td>发送时的全部控件、用途、顺序，以及该包的学习报告/技能/步骤</td><td>旧包保持快照，不被后续编辑覆盖。</td></tr>
-<tr><td>Chrome专用资料</td><td>浏览器登录和网站状态</td><td>与学习资料分开；过期回同一Chrome重新登录，不导出凭据。</td></tr>
+<tr><td>Chrome专用资料</td><td>固定的浏览器数据根、登录和网站状态</td><td>设置中单独保存；与程序、学习资料分开，不自动移动或复制。</td></tr>
 <tr><td>ZCode原生聊天</td><td>原生会话和历史，由ZCode管理</td><td>不保证完整聊天都在资料目录，不能只复制资料当作完整备份。</td></tr>
 </tbody></table></div>
-<p>资料与项目不同也可以发送，任务会明确引用资料的绝对位置。移动程序、改资料目录和迁移原生项目/会话是三件事；当前切换不搬旧标注，更不复制数据库或偷偷改历史身份。</p>
+<p>资料与项目不同也可以发送，任务会明确引用资料的绝对位置。移动程序、改学习资料目录、换Chrome资料目录和迁移原生项目/会话分别处理；当前切换不搬旧标注、profile或聊天库。</p>
 <div class="placeholder" role="note"><strong>截图占位 B · 两个目录对照</strong><p>补拍设置中“资料目录”与连接返回的“ZCode学习空间”，以及“使用 ZCode 学习空间”入口。裁到字段即可；遮住用户名和其他路径。若不相同，保留能说明差别的文件夹名称。</p></div></section>
 <section><div class="head"><span class="num">3</span><h2>连接桌面，再选择已有模型</h2></div>
 <p>连接成功先表示原生桥可用，不表示已经发起学习。模型列表从当前桌面读取，与ZCode同源；读取列表不临时新建聊天。到“ZCode 桌面与模型”点“刷新模型”，选择服务商和“本会话模型”，或保留“跟随后端当前模型”。每次发送使用真实模型身份，不改全局默认；最后点“保存并完成”，下次沿用路径和选择，不保存密钥。</p>
 <p>模型账号、API key和provider配置仍在ZCode的受支持入口设置；采集器只保存路径、模型选择等非秘密信息，不要求你复制Key。桥未就绪就明确报错，不把CLI连通冒充桌面接入。</p>
 <div class="placeholder" role="note"><strong>截图占位 C · 原生连接和模型列表</strong><p>补拍实际连接结果、学习空间和当前模型选择。模型名称/编号可以保留；账号、Key、认证token及发现文件内容必须遮住。未实际连接时不画“成功”截图。</p></div></section>
 <section><div class="head"><span class="num">4</span><h2>在专用Chrome保存控件用途</h2></div>
-<p>主窗点“启动 Chrome”，在该浏览器登录网站。刷新选页并开启采集，网页右键需要的控件，保存名称、用途、条件与预期结果。每项只占一行，编辑才看详情，“⋯”删除/排序。</p>
+<p>先在「设置 → 学习工作区 → Chrome 资料目录」核对固定位置，按需“选择”，再点“保存并完成”。当前源码优先使用已保存目录，其次保留启动位置已有的旧专用目录，新用户才用 <span class="path">%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data</span>。它独立于程序和学习资料目录，不自动搬旧资料。</p>
+<p>以前在EXE旁或源码.local下登录过，程序移动后找不到原会话时，明确选择原来的专用资料目录。选择数据根，不选里面的Default子目录；程序不强制切到Default。这个设置只用于新启动，复用已有CDP时仍以那个浏览器的实际profile为准。</p>
+<p>主窗点“启动 Chrome”，在该专用浏览器本人登录网站。日常Edge与这个Chrome是不同会话，Edge里已登录不代表Chrome已登录。固定资料目录有助复用现有会话，但不保证Google接受登录或解除风控；遇到提示由本人按网站正常流程处理。<a href="https://developer.chrome.com/blog/remote-debugging-port">Chrome136起的远程调试要求</a>也需要使用非默认数据目录。</p>
+<p>刷新选页并开启采集，网页右键需要的控件，保存名称、用途、条件与预期结果。每项只占一行，编辑才看详情，“⋯”删除/排序。</p>
 <p>网页上的「控件采集模式」提示挡住页面时，可以按住标题拖开，也可以点右侧「×」隐藏提示，继续右键标注。要结束采集，点提示上的「停止」或主窗的「关闭」。</p>
 <p>右键选中网页里的输入框后，可以直接输入“这个位置是做什么的”。标注框会保留键盘焦点。保存或取消后，焦点回到刚才的页面控件，原网页的搜索词保持原样。</p>
 <p>无需预先勾选读取、填写或点击。新任务让AI根据用途与当前控件判断；勾选“按此顺序操作”只表示你的声明，不代表已经执行验证。</p>
@@ -53,5 +56,5 @@
 <section><h2>关掉业务页签后继续使用</h2><div class="grid"><article class="tile"><h3>保留浏览器</h3><p>可以关掉业务页签。保持专用浏览器运行，登录状态会留在这次使用的浏览器。</p></article><article class="tile"><h3>回 ZCode 提出同类任务</h3><p>新版技能会让采集器用 CDP 打开已知的网址，确认页面后继续。已有验证过的一次查询时，会直接获取结果。</p></article></div><p>旧资料可继续使用。若旧技能保存的是旧 EXE 的位置，切到新版，再请 ZCode 根据随包学习技能补一段页签恢复步骤。登录失效时回同一专用浏览器重新登录。</p></section>
 <section><h2>CLI：首次插件安装与兼容诊断</h2><p>首次“安装连接桥”需要有插件管理能力的CLI，可用桌面捆绑入口或独立安装；日常会话由原生桌面驱动。独立CLI也可诊断本地后台：自动优先PATH，再回退捆绑入口，版本只记录、真实协议决定连通。CLI/索引结果不能代替原生对话打开或实时消息。</p><p>普通独立CLI脚本需要配套Node与完整相邻资源，部署AI可按技能核对安装和路径。采集器成品自身不需Python；辅助生成器只生成启动器，不安装扩展或绕过权限。</p></section>
 <p>给AI部署：读取<a href="../skills/cdp-picker-deploy/SKILL.md">部署技能</a>。学习原理见<a href="cdp-learning.html">图解说明</a>，当前未验范围见<a href="known-issues.md">限制</a>。桥token、凭据、profile、私人对话与日志留在本机，不进入任务或发布包。</p>
-<p class="foot">所有截图框都是待补拍占位。首次安装需重载扩展一次，日常不用重启。本RC的真实原生安装/授权及GUI全链待目标机验收，不替代0.3.0稳定版；不用示意图伪装成功。</p>
+<p class="foot">所有截图框都是待补拍占位。首次安装需重载扩展一次，日常不用重启。当前源码的配置改动尚未作为新安装包发布；既有包以其实际设置和验证记录为准。真实原生安装/授权及GUI全链需单独验收，不用示意图伪装成功。</p>
 </main></body></html>

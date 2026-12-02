@@ -10,7 +10,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from cdp_client import CDPClient, CDPProtocolError, validate_endpoint
-from cdp_network import NetworkJobError, observe_network, prepare_query, query_expression
+from cdp_network import NetworkJobError, navigation_url_hash, observe_network, prepare_query, query_expression
 from workspace import atomic_write, page_identity, safe_url, sanitize_text
 from zcode_handoff import HandoffError, workspace_lock
 
@@ -20,6 +20,7 @@ _HASH = re.compile(r'[a-f0-9]{64}\Z')
 _ACTIONS = {'read', 'click', 'fill', 'select', 'check'}
 _OPERATIONS = {'ensure-page', 'inspect', 'discover-controls', 'read-page', 'act', 'observe-network', 'query-json'}
 _RESEARCH_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,47}\Z')
+_REGION_SELECTOR_LIMIT = 512
 _LIVE_PAGE = '(() => ({url: location.href, title: document.title, ready: document.readyState}))()'
 _URL_SECRET = re.compile(r'(?:token|password|passwd|cookie|authorization|secret|credential|assertion|session|oauth|api[-_]?key|signature|(?:^|[?&#])code)[^&#?=]*=', re.I)
 
@@ -286,6 +287,35 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                        or not isinstance(item.get('capture'), dict) for item in captures)
                 or len({item['captureId'] for item in captures}) != len(captures)):
             raise TaskBlocked('invalid-captures', '页面包控件资料无效或重复。')
+        sample_discovery = operation == 'discover-controls' and any(key in job for key in ('captureId', 'regionSelector', 'peerSelector'))
+        sample_capture = None
+        region_selector = None
+        peer_selector = None
+        if sample_discovery:
+            if ('captureId' not in job or 'regionSelector' not in job
+                    or 'researchId' in job or 'researchUrl' in job):
+                raise TaskBlocked('invalid-discovery-scope', '样本探索需要 captureId 与 regionSelector 成对提供，不能混用研究页签。')
+            region_selector = job['regionSelector']
+            if (not isinstance(region_selector, str) or not region_selector.strip()
+                    or len(region_selector.strip()) > _REGION_SELECTOR_LIMIT
+                    or any(ord(character) < 32 or ord(character) == 127 or 0xD800 <= ord(character) <= 0xDFFF
+                           for character in region_selector)):
+                raise TaskBlocked('invalid-discovery-scope', 'regionSelector 需要 1 至 512 字符、不含控制字符的 CSS 区域定位。')
+            region_selector = region_selector.strip()
+            if 'peerSelector' in job:
+                peer_selector = job['peerSelector']
+                if (not isinstance(peer_selector, str) or not peer_selector.strip()
+                        or len(peer_selector.strip()) > _REGION_SELECTOR_LIMIT
+                        or any(ord(character) < 32 or ord(character) == 127 or 0xD800 <= ord(character) <= 0xDFFF
+                               for character in peer_selector)):
+                    raise TaskBlocked('invalid-discovery-scope', 'peerSelector 需要 1 至 512 字符、不含控制字符的 CSS 同类筛选。')
+                peer_selector = peer_selector.strip()
+            capture_id = job['captureId']
+            if not isinstance(capture_id, str) or not capture_id or len(capture_id) > 80:
+                raise TaskBlocked('capture-not-found', '样本需要当前页面包中的有效 captureId。')
+            sample_capture = next((item for item in captures if item['captureId'] == capture_id), None)
+            if sample_capture is None:
+                raise TaskBlocked('capture-not-found', '样本不在当前页面包中，未探索其他控件。')
         connection = bundle.get('connection')
         if not isinstance(connection, dict):
             raise TaskBlocked('missing-connection', '页面包缺少实际 CDP 连接信息。')
@@ -320,7 +350,7 @@ def run_task(input_path, output_path, client_factory=CDPClient):
             expected_page, initial_hash = research_page, research_hash
             expected_hash = job.get('expectedUrlHash', initial_hash)
             target_id = None
-        elif operation == 'discover-controls' or 'researchUrl' in job:
+        elif (operation == 'discover-controls' and not sample_discovery) or 'researchUrl' in job:
             raise TaskBlocked('research-id-needed', '查看新控件或指定研究地址需要独立的 researchId。')
         ready_path = None
         if operation in {'observe-network', 'query-json'} and not expected_page['origin'].startswith(('http://', 'https://')):
@@ -329,6 +359,12 @@ def run_task(input_path, output_path, client_factory=CDPClient):
             duration_ms = job.get('durationMs', 8000)
             if type(duration_ms) is not int or not 250 <= duration_ms <= 20000:
                 raise TaskBlocked('invalid-observation-window', '网络观察时长应为 250 至 20000 毫秒。')
+            include_response_schema = job.get('includeResponseSchema', False)
+            if type(include_response_schema) is not bool:
+                raise TaskBlocked('invalid-observation-schema-option', 'includeResponseSchema 应明确为 true 或 false。')
+            include_document = job.get('includeDocument', False)
+            if type(include_document) is not bool:
+                raise TaskBlocked('invalid-document-observation-option', 'includeDocument 应明确为 true 或 false。')
             if 'readyPath' in job:
                 ready_value = job['readyPath']
                 if not isinstance(ready_value, str) or not Path(ready_value).is_absolute():
@@ -399,17 +435,49 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                     ready_path.parent.mkdir(parents=True, exist_ok=True)
                     with ready_path.open('x', encoding='utf-8') as stream:
                         json.dump({'status': 'listening', 'windowMs': duration_ms}, stream)
-            observed = observe_network(client, live_url, duration_ms, mark_ready)
-            after_observation = _eval(client, '(() => ({url: location.href}))()')
-            if after_observation.get('url') != live_url:
+            observed = observe_network(client, live_url, duration_ms, mark_ready,
+                                       include_response_schema=include_response_schema,
+                                       include_document=include_document)
+            after_observation = _eval(client, ('(() => ({url: location.href, title: document.title, ready: document.readyState}))()'
+                                              if include_document else '(() => ({url: location.href}))()'))
+            end_url = after_observation.get('url')
+            if include_document:
+                if not isinstance(end_url, str) or after_observation.get('ready') != 'complete':
+                    raise TaskBlocked('document-navigation-unverified', '监听结束时的文档尚未稳定，未登记导航证据。')
+                end_page = page_identity(end_url)
+                if end_page['origin'] != expected_page['origin']:
+                    raise TaskBlocked('document-origin-mismatch', '顶层文档进入了其他来源，本次不登记导航证据。')
+                documents = [item for item in observed.get('evidence', {}).get('requests', [])
+                             if item.get('type') == 'Document']
+                if (any(item.get('finished') is not True for item in documents)
+                        or (documents and documents[-1].get('navigationUrlSha256') != navigation_url_hash(end_url))
+                        or (not documents and end_url != live_url)):
+                    raise TaskBlocked('document-navigation-unverified', '终页未能对应本轮完成的同源顶层 GET，未放宽原页面校验。')
+                actual_hash = _fingerprint(end_url)
+                observed['evidence']['navigation'] = {
+                    'start': {'url': actual_page['url'], 'urlSha256': _fingerprint(live_url)},
+                    'end': {'url': end_page['url'], 'urlSha256': actual_hash},
+                    'changed': end_url != live_url, 'sameOrigin': True, 'topFrameVerified': True}
+                actual_page = end_page
+                live['title'] = after_observation.get('title', live.get('title', ''))
+            elif end_url != live_url:
                 raise TaskBlocked('page-changed', '监听期间起始页已变化，本次不登记接口证据。')
         elif operation == 'query-json':
             observed = _eval(client, query_expression(query, live_url))
             result['businessSuccessVerified'] = False
         else:
-            parameters = {'operation': operation, 'expectedLiveUrl': live_url,
-                          'captures': captures, 'captureId': job.get('captureId'),
-                          'action': job.get('action'), 'value': job.get('value')}
+            if sample_discovery:
+                parameters = {'operation': operation, 'expectedLiveUrl': live_url,
+                              'captures': [sample_capture], 'captureId': sample_capture['captureId'],
+                              'regionSelector': region_selector}
+                if peer_selector is not None:
+                    parameters['peerSelector'] = peer_selector
+            else:
+                parameters = {'operation': operation, 'expectedLiveUrl': live_url,
+                              'captures': captures,
+                              'action': job.get('action'), 'value': job.get('value')}
+                if 'captureId' in job:
+                    parameters['captureId'] = job['captureId']
             if action_policy is not None:
                 parameters['actionPolicy'] = action_policy
             script = SCRIPT.read_text(encoding='utf-8')

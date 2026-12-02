@@ -14,7 +14,7 @@
 | `paths.workspaceDir` | 已存在的采集/交接记录目录，非磁盘根 | 传给 CLI 的 cwd、页面包与会话身份依赖它；不等于 CLI 安装目录 |
 | 生成的 `zcode-backend.cmd` | 只有绝对 Node + 脚本 + `%*` 的标准包装器 | 解析器提取 argv，不执行整个 CMD |
 | `connection.cdpEndpoint` | 本机 Chrome CDP 的 HTTP 端点，如 127.0.0.1:9222 | 不是 ZCode app-server；app-server 是子进程 stdio，无网络监听 URL |
-| `inventory.chromeProfileDir` | 采集器专用持久 Chrome profile 实际位置 | 不是浏览器密码导出；登录仍由本人在 Chrome 完成 |
+| `inventory.chromeProfileDir` | 采集器专用持久Chrome数据根的实际位置，核对设置中的 `chromeProfileDir` 与浏览器实际Profile Path | 不是程序或学习资料目录，也不是凭据导出；登录仍由本人在Chrome完成 |
 | `inventory.desktopExe` | 当前用户真正安装的 ZCode 桌面程序与 ProductVersion；需要覆盖时用 `CDP_PICKER_DESKTOP_EXE` | 独立 CLI 即使同名 ZCode.exe，也不是桌面索引适配目标 |
 | `inventory.desktopIndexPath` | 桌面对话列表 tasks-index.sqlite 实际路径；需要覆盖时用 `CDP_PICKER_DESKTOP_INDEX` | 不是 CLI 会话正文库；不能手工复制/覆盖来“接上”会话 |
 | `inventory.cliSessionDbPath` | 同一运行环境真实 CLI 会话库路径；需要覆盖时用 `CDP_PICKER_CLI_DATABASE` | sessionId 必须来自原生 CLI，不编造、不凭标题匹配 |
@@ -22,7 +22,9 @@
 | `inventory.sourceCommit` / `cliVersion` | 本次构建/检测得到的事实 | README 最新源码不证明旧已安装 0.16.9 行为一致 |
 | `pathEnvironment` | 启动采集器时仅对子进程继承的可选路径变量 | 不是系统环境修改；不是凭据传输渠道 |
 
-冻结成品默认 profile 为 EXE 旁 `CDP-Chrome-Profile`，记录目录为 EXE 旁 `CDP-Picker-Workspace`；源码默认使用其 `.local/`。以实际启动参数/设置为准。日志在记录工作区 `.logs/picker.log`，交接状态及索引备份在 `.handoffs/`；这些历史、页面与会话元数据不提交 Git。专用 profile 保留会话，不承诺永久登录；过期由用户在同一 Chrome 重新登录。
+当前源码的Chrome资料目录优先使用已保存的 `chromeProfileDir`，其次保留当前启动位置能找到的旧 `CDP-Chrome-Profile`（冻结EXE旁或源码 `.local/` 下），最后才用 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`。该路径独立持久保存，不随程序或学习资料目录变化；设置中可明确选择原专用目录，不复制、移动或强制切换到 `Default`。复用既有CDP端点时仍须核对它的实际profile。
+
+学习资料目录优先当前 `--workspace`、已保存 `workspaceDir`、已有旧 `CDP-Picker-Workspace`，最后用Documents/CDP-Picker-Learning。旧包行为以其实际设置和版本为准；当前源码变更不代表已发布新安装包。日志在资料目录 `.logs/picker.log`，交接状态及索引备份在 `.handoffs/`，不提交Git。专用profile不保证永久登录或解除Google风控；过期由本人在同一Chrome正常登录。更多核对见[Chrome与CDP](chrome-cdp.md)。
 
 ## 实际发现与选择
 

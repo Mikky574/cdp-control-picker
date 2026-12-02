@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from picker_settings import PickerSettings, SettingsError, clean_settings, default_settings_path, recommended_workspace
+from picker_settings import PickerSettings, SettingsError, clean_settings, default_settings_path, recommended_workspace, recommended_chrome_profile, _settings_write_lock
 
 
 class PickerSettingsTests(unittest.TestCase):
@@ -53,6 +53,94 @@ class PickerSettingsTests(unittest.TestCase):
         self.assertEqual(self.store.load()['cdpEndpoint'], 'http://127.0.0.1:9223')
         with self.assertRaises(SettingsError):
             self.store.save({**self.settings(), 'cdpEndpoint': 'http://example.test:9223'})
+
+    def test_profile_choice_prefers_saved_then_existing_legacy_without_creating_or_moving(self):
+        saved=self.base/'chosen-profile';legacy=self.base/'legacy-app'/'CDP-Chrome-Profile'
+        legacy.mkdir(parents=True)
+        with patch.dict(os.environ,{'LOCALAPPDATA':str(self.base/'per-user')}):
+            self.assertEqual(PickerSettings.choose_chrome_profile(str(saved),legacy),saved.resolve())
+            self.assertEqual(PickerSettings.choose_chrome_profile(None,legacy),legacy.resolve())
+            expected=self.base/'per-user'/'CDP-Control-Picker'/'Chrome-User-Data'
+            self.assertEqual(PickerSettings.choose_chrome_profile(None,self.base/'missing-legacy'),expected)
+            self.assertFalse(expected.exists())
+        self.assertFalse(saved.exists())
+        self.assertEqual(list(legacy.iterdir()),[])
+
+    def test_new_profile_default_is_independent_of_executable_cwd_and_workspace(self):
+        with patch.dict(os.environ,{'LOCALAPPDATA':str(self.base/'per-user')}):
+            expected=self.base/'per-user'/'CDP-Control-Picker'/'Chrome-User-Data'
+            for moved in ('first-install','new-release'):
+                with patch.object(sys,'executable',str(self.base/moved/'Picker.exe')), \
+                     patch.object(sys,'frozen',True,create=True), \
+                     patch.object(Path,'cwd',return_value=self.base/moved):
+                    self.assertEqual(recommended_chrome_profile(),expected)
+                    self.assertEqual(PickerSettings.choose_chrome_profile(),expected)
+            self.assertFalse(expected.exists())
+
+    def test_profile_setting_survives_workspace_change_without_creating_browser_data(self):
+        profile=self.base/'fixed-browser-data'
+        self.store.save({**self.settings(),'chromeProfileDir':str(profile)})
+        updated=self.store.load()
+        self.assertEqual(updated['chromeProfileDir'],str(profile))
+        updated['workspaceDir']=str(self.base/'another-learning-workspace')
+        self.store.save(updated)
+        self.assertEqual(self.store.load()['chromeProfileDir'],str(profile))
+        self.assertFalse(profile.exists())
+
+    def test_legacy_config_without_profile_stays_unchanged_when_loaded(self):
+        self.store.save(self.settings());before=self.store.path.read_bytes()
+        self.assertNotIn('chromeProfileDir',self.store.load())
+        self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_browser_patch_is_validated_and_keeps_other_saved_fields(self):
+        original = self.store.save(self.settings())
+        profile = str(self.base / 'fixed-browser-data')
+        result = self.store.patch_browser({'chromeProfileDir': profile, 'cdpEndpoint': 'http://localhost:9224/'})
+        self.assertEqual(result, {**original, 'chromeProfileDir': profile, 'cdpEndpoint': 'http://127.0.0.1:9224'})
+        for patch_value in ({'modelSelection': None}, {'cdpEndpoint': 'http://10.0.0.1:9222'}):
+            with self.assertRaises(SettingsError):
+                self.store.patch_browser(patch_value)
+            self.assertEqual(self.store.load(), result)
+        self.store.path.write_text('{invalid', encoding='utf-8')
+        with self.assertRaises(SettingsError):
+            self.store.patch_browser({'cdpEndpoint': 'http://localhost:9223'})
+        self.assertEqual(self.store.path.read_text(encoding='utf-8'), '{invalid')
+
+    def test_stale_gui_preserves_cli_browser_changes_or_reports_conflict(self):
+        opened = self.store.save(self.settings())
+        baseline = self.store.browser_values(opened)
+        visible = {**opened, 'chromeProfileDir': str(self.base / 'resolved-legacy-profile'),
+                   'cdpEndpoint': 'http://127.0.0.1:9222'}
+        original_browser = self.store.browser_values(visible)
+        incoming = self.store.patch_browser({'cdpEndpoint': 'http://127.0.0.1:9224',
+                                            'chromeProfileDir': str(self.base / 'cli-profile')})
+        changed_workspace = str(self.base / 'new-workspace')
+        result = self.store.save({**visible, 'workspaceDir': changed_workspace},
+                                 browser_baseline=baseline, browser_original=original_browser)
+        self.assertEqual(result, {**incoming, 'workspaceDir': changed_workspace})
+        with self.assertRaisesRegex(SettingsError, '配置已被其他进程修改'):
+            self.store.save({**visible, 'cdpEndpoint': 'http://127.0.0.1:9225'},
+                            browser_baseline=baseline, browser_original=original_browser)
+        self.assertEqual(self.store.load(), result)
+
+    def test_browser_patch_waits_for_existing_writer_to_release_its_lock(self):
+        original = self.store.save(self.settings())
+        with _settings_write_lock(self.store.path.with_name('settings.json.lock')):
+            with self.assertRaisesRegex(SettingsError, '另一进程正在保存'):
+                PickerSettings(self.store.path).patch_browser({'cdpEndpoint': 'http://localhost:9224'})
+            self.assertEqual(self.store.load(), original)
+        result = self.store.patch_browser({'cdpEndpoint': 'http://localhost:9224'})
+        self.assertEqual(result['cdpEndpoint'], 'http://127.0.0.1:9224')
+
+    def test_invalid_or_daily_profile_paths_do_not_replace_existing_settings(self):
+        self.store.save(self.settings());before=self.store.path.read_bytes()
+        local=self.base/'per-user'
+        daily=local/'Google'/'Chrome'/'User Data'
+        with patch.dict(os.environ,{'LOCALAPPDATA':str(local)}):
+            for profile in ('relative-profile',str(Path(self.base.anchor)),str(daily),str(daily/'Default'),'C:/bad\nprofile'):
+                with self.subTest(profile=profile),self.assertRaises(SettingsError):
+                    self.store.save({**self.settings(),'chromeProfileDir':profile})
+                self.assertEqual(self.store.path.read_bytes(),before)
 
     def test_unknown_keys_secrets_and_invalid_models_never_replace_existing_config(self):
         self.store.save(self.settings());before=self.store.path.read_bytes()
