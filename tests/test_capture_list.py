@@ -157,6 +157,23 @@ class CaptureListTests(unittest.TestCase):
         self.settle(root)
         self.assertLessEqual(widget.viewport_height(), max(20, six_height // 2))
 
+    def test_selected_purpose_preview_fits_without_expanding_the_control_row(self):
+        root, widget, _ = self.widget(1.75, font_size=14)
+        widget.set_records([self.record('cap-short'), self.record('cap-long', long=True)])
+        self.settle(root)
+        height = widget.winfo_reqheight()
+        self.assertEqual(widget.preview.cget('text'), '用途 · 读取信息')
+        widget.select('cap-long')
+        self.settle(root)
+        self.assertEqual(widget.winfo_reqheight(), height)
+        shown = widget.preview.cget('text')
+        self.assertTrue(shown.startswith('用途 · 先填写'))
+        self.assertTrue(shown.endswith('…'))
+        self.assertLessEqual(widget.body_font.measure(shown), widget.preview.winfo_width())
+        widget.set_records([])
+        self.settle(root)
+        self.assertFalse(widget.preview.grid_info())
+
     def test_menu_boundaries_and_callbacks_keep_the_correct_control_identity(self):
         root, widget, calls = self.widget()
         records = [self.record('cap-a'), self.record('cap-b'), self.record('cap-c')]

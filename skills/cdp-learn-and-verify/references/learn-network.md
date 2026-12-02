@@ -1,22 +1,41 @@
 # 第二阶段：从前端动作定位接口
 
-先有当前步骤的前端输入、动作和结果结论，再探索它实际触发的请求。后端请求不能反过来替代尚未理解的页面逻辑。已有维护方文档、源码或接口约定可以解释字段；仍需核对当前浏览器实际使用的接口、身份与结果。
+先确认当前前端输入、动作和结果，再解释它实际触发的请求。已有安全、明确的前端样本时，可在执行它之前启动本轮监听，先读动作回执再读请求。已有足够的同一动作证据时直接沿用。维护方文档、源码或接口约定可帮助解释字段，实际接口、身份与结果以本轮证据为准。
 
-## 一次代表性观察
+## 首选同一次动作的回执
 
-从当前学习入口取得 `runtime.command`，将 `bundleRef` 相对入口所在目录解析为准确的绝对 `bundlePath`（旧包使用已给页面包路径）。先确认 `runtime.networkOperations` 声明 `observe-network`。在本包 `learning/` 创建独立请求：
+使用新版项目运行器且本轮是同址只读动作时，用当前预检回执指纹和一个标注控件，随 `act` 给出结果判据与 `observeNetwork: true`。通过项目 CDP Skill 的 `scripts/run-job.ps1` 提交。示例路径、控件编号和文案均为虚构。
+
+```json
+{
+  "schemaVersion": 1,
+  "bundlePath": "C:/workspace/page-bundles/page-example/page-bundle.json",
+  "operation": "act",
+  "captureId": "cap-next-page",
+  "action": "click",
+  "purposeScope": "read-only",
+  "expectedUrlHash": "上次工具结果中的完整指纹",
+  "readback": {"containsText": "当前第 2 页"},
+  "observeNetwork": true
+}
+```
+
+先检查 `businessSuccessVerified`，证实前端结果后读同一回执里的 `evidence.network.requests`。监听包含有界响应结构。`waiting-frontend` 时只处理前端卡点；`unavailable` 时检查缺的证据，复用已有可归属的结果。已经派发的动作不因需要响应结构而重新操作。
+
+## 独立监听
+
+整页导航可使用独立监听。将 `bundleRef` 相对学习入口解析为绝对 `bundlePath`（旧包使用已给页面包路径），在本包 `learning/` 创建独立请求，再用项目 CDP Skill 提交。v2 运行器按完整包核对能力，较早的入口按它原有的 `runtime.networkOperations` 确认支持 `observe-network`，并沿用对应运行方式。
 
 ```json
 {
   "schemaVersion": 1,
   "bundlePath": "C:/workspace/page-bundles/page-example/page-bundle.json",
   "operation": "observe-network",
-  "durationMs": 10000,
   "readyPath": "C:/workspace/page-bundles/page-example/learning/observe-ready.json"
 }
 ```
 
-按[任务协议](../../cdp-browser-runtime/references/jobs.md)后台启动监听，等本轮独立 `readyPath` 出现，再从正常页面入口触发一次已理解且可安全执行的动作。就绪文件必须是本轮尚不存在的文件，不能用上轮残留判断已启动；未就绪不触发。窗口默认8000毫秒，可用范围250至20000。记录本轮前端问题与对应结果引用，不记录整个页面事件。
+按[任务协议](../../cdp-browser-runtime/references/jobs.md)后台启动监听，等本轮独立 `readyPath` 出现，再从正常入口触发一次可安全执行的代表动作。就绪文件使用新路径。窗口默认 8000 毫秒，范围 250 至 20000；已有本页调用延迟证据时才延长。等待超时、动作可能已派发或窗口没捕获到请求时，先核对现状与具体原因。记录本轮前端问题及对应结果引用。
 
 默认仅观察准确顶层页签的同源XHR/fetch，并要求监听结束时URL未变。已确认某次搜索/翻页会走整页GET导航时，显式加 `includeDocument: true`：额外观察同一附着页签、原顶层frame、原origin的Document请求元数据。它仍先核对起始页，不自动点击、不读取文档正文、不扩大业务范围。
 
@@ -32,7 +51,7 @@
 
 ## 关联并弄清每项输入
 
-先排除埋点、菜单加载、预取、自动保存、分页与轮询。按触发窗口、方法/路径、对象身份、业务输入与结果对照关联；时间相近或共享URL片段不构成充分证据。用一条合适的对照输入验证映射，不扫描未知接口或批量猜参数。
+从一个能影响本轮结果的候选开始，按触发窗口、方法和路径、对象身份、业务输入与结果对照关联。时间相近或共享 URL 片段仍需证据。一个最小对照便能确定映射时就收束；确需第二样本时说明要区分的假设，避免轮流试所有页面、年份或参数。
 
 每个必要业务字段保存以下小结：
 
@@ -66,7 +85,7 @@ Cookie、Authorization、CSRF及签名值由站点正常机制在浏览器内使
 }
 ```
 
-后续调用带上次回执的 `expectedUrlHash`。一次运行只发一次GET，明确列出需要的JSON字段，最多20项；路径支持点分隔和一个数组通配符，每组最多50项。HTTP 200后继续核对对象身份、业务状态与前端对照结果，才标接口已验证。
+传上次回执的 `page.urlSha256` 为 `expectedUrlHash`。`query` 的值都是字符串，例如 `"page": "1"`；先对照请求约定再执行。一次运行只发一次 GET，字段选本轮所需的结果，最多 20 项；路径支持点分隔和一个数组通配符，每组最多 50 项。HTTP 200 后仍需核对对象身份、业务状态与前端结果，才标接口已验证。
 
 现有入口不支持自定义认证头、跨源或POST重放；观察到POST不等于能直接调用。需要这些能力时说明缺口，保留前端路径；若当前任务另有正式接口与受支持工具，按其契约实现和验证。跳转、缺字段、登录失效或请求未知时先核对，不盲目重发。
 

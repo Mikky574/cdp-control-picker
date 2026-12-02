@@ -1,3 +1,3 @@
 # 旧运行协议入口
 
-CDP执行协议已独立，按需读取[独立CDP任务协议](../../cdp-browser-runtime/references/jobs.md)。原有job与命令参数保持兼容；不因技能位置变化改写旧包策略。
+项目初次准备时读[独立 CDP Skill](../../cdp-browser-runtime/SKILL.md)，后续任务复用项目副本中的 `scripts/run-job.ps1`。需要特定操作或历史 v1 入口时按需查[任务协议](../../cdp-browser-runtime/references/jobs.md)。旧包的动作和兼容策略沿用原约定。

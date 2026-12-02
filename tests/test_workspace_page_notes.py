@@ -22,7 +22,7 @@ class PageNotesTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / 'workspace'
         self.skill = self.root / '.capture-kit' / 'cdp-page-contract' / 'SKILL.md'
-        for name in ('cdp-page-contract', 'cdp-learn-and-verify', 'cdp-browser-runtime'):
+        for name in ('cdp-page-contract', 'cdp-learn-and-verify', 'cdp-browser-runtime', 'cdp-light-explore'):
             path = self.skill.parent.parent / name / 'SKILL.md'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('Fixture skill only.\n', encoding='utf-8')
@@ -82,6 +82,18 @@ class PageNotesTests(unittest.TestCase):
         bounded = '界' * (MAX_PAGE_NOTE_BYTES // 3)
         self.assertEqual(self.workspace.set_page_note(PAGE, bounded), bounded)
         self.assertLessEqual(len(self.workspace.page_note(PAGE).encode('utf-8')), MAX_PAGE_NOTE_BYTES)
+
+    def test_learning_note_preserves_requested_loopback_service_port_before_chinese_punctuation(self):
+        note = ('在 http://127.0.0.1:54744，提供查询。备用 http://[::1]:8080。'
+                '调试地址 https://USER:PRIVATE_PASSWORD@example.test/orders?secret=PRIVATE_QUERY#PRIVATE_FRAGMENT')
+        expected = ('在 http://127.0.0.1:54744，提供查询。备用 http://[::1]:8080。'
+                    '调试地址 https://example.test/orders')
+        self.capture('cap-a')
+        self.assertEqual(self.workspace.set_page_note(PAGE, note), expected)
+        exported, bundle = self.export(learning=True)
+        self.assertEqual(bundle['pageNote'], expected)
+        small = json.loads((Path(exported['directory']) / 'learning-input.json').read_text(encoding='utf-8'))
+        self.assertEqual(small['pageNote'], expected)
 
     def test_invalid_optional_note_state_fails_closed_without_ignoring_delete_records(self):
         self.capture('cap-a')

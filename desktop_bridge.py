@@ -215,8 +215,11 @@ class DesktopBridge:
     def open_session(self, session_id):
         return self.request("open", {"sessionId": session_id})
 
-    def read_session(self, session_id, *, view="messages", limit=100):
-        return self.request("read", {"sessionId": session_id, "view": view, "limit": limit})
+    def read_session(self, session_id, *, view="messages", limit=100, cursor=None):
+        params = {"sessionId": session_id, "view": view, "limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        return self.request("read", params)
 
     def wait_operation(self, operation, *, timeout_ms=10000):
         return self.request("wait", {"operations": [operation], "mode": "all", "timeoutMs": timeout_ms})

@@ -16,7 +16,7 @@
 
 推荐固定学习项目与资料目录集中管理。切换资料目录不搬旧资料，移动程序不迁移原生项目/聊天库；迁移必须核对实际身份，不复制数据库试错。设置保存在%LOCALAPPDATA%/CDP-Control-Picker/settings.json，只含路径和modelSelection{providerId,modelId}或null；“保存并完成”后沿用，不含Key/token。当前--workspace优先已存目录，再保留已有旧目录，最后使用Documents/CDP-Picker-Learning；可创建新目录但不搬旧资料。默认“跟随后端当前模型”，显式选择从真实目录刷新；部署JSON模板仍不是程序自动配置。
 
-Chrome资料目录在「设置 → 学习工作区」单独查看、选择并保存。已保存 `chromeProfileDir` 优先，其次保留当前启动位置已有的旧专用目录，最后用 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`；不自动搬旧profile，不强制 `Default` 子profile。已有端点仍按实际浏览器核对，不能用设置路径推定已复用实例的身份。日常Edge和专用Chrome不共享登录；固定目录也不保证解除Google风控。详见[Chrome与CDP](../../cdp-picker-deploy/references/chrome-cdp.md)。
+Chrome资料目录在「设置 → 学习工作区」单独查看、选择并保存。已保存的 `chromeProfileDir` 绝对路径优先。留空时每次按实际程序位置计算，源码用仓库内的 `.local/CDP-Chrome-Profile`，便携版用 EXE 同级的 `CDP-Chrome-Profile`。旧资料保留在原处，浏览器沿用已有的profile选择。已有端点仍按实际浏览器核对，设置路径只代表新启动使用的目录。详见[Chrome与CDP](../../cdp-picker-deploy/references/chrome-cdp.md)。
 
 ## 人的操作
 

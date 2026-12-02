@@ -54,28 +54,34 @@ class PickerSettingsTests(unittest.TestCase):
         with self.assertRaises(SettingsError):
             self.store.save({**self.settings(), 'cdpEndpoint': 'http://example.test:9223'})
 
-    def test_profile_choice_prefers_saved_then_existing_legacy_without_creating_or_moving(self):
-        saved=self.base/'chosen-profile';legacy=self.base/'legacy-app'/'CDP-Chrome-Profile'
-        legacy.mkdir(parents=True)
-        with patch.dict(os.environ,{'LOCALAPPDATA':str(self.base/'per-user')}):
-            self.assertEqual(PickerSettings.choose_chrome_profile(str(saved),legacy),saved.resolve())
-            self.assertEqual(PickerSettings.choose_chrome_profile(None,legacy),legacy.resolve())
-            expected=self.base/'per-user'/'CDP-Control-Picker'/'Chrome-User-Data'
-            self.assertEqual(PickerSettings.choose_chrome_profile(None,self.base/'missing-legacy'),expected)
+    def test_source_profile_follows_checkout_without_creating_or_moving_data(self):
+        checkout = self.base / 'other-checkout'
+        expected = checkout / '.local' / 'CDP-Chrome-Profile'
+        with (patch('picker_settings.__file__', str(checkout / 'picker_settings.py')),
+              patch.object(sys, 'frozen', False, create=True),
+              patch.object(Path, 'cwd', return_value=self.base / 'unrelated-cwd')):
+            self.assertEqual(recommended_chrome_profile(), expected)
+            self.assertEqual(PickerSettings.choose_chrome_profile(''), expected)
             self.assertFalse(expected.exists())
-        self.assertFalse(saved.exists())
-        self.assertEqual(list(legacy.iterdir()),[])
+            expected.mkdir(parents=True)
+            self.assertEqual(PickerSettings.choose_chrome_profile(), expected)
+            self.assertEqual(list(expected.iterdir()), [])
 
-    def test_new_profile_default_is_independent_of_executable_cwd_and_workspace(self):
-        with patch.dict(os.environ,{'LOCALAPPDATA':str(self.base/'per-user')}):
-            expected=self.base/'per-user'/'CDP-Control-Picker'/'Chrome-User-Data'
-            for moved in ('first-install','new-release'):
-                with patch.object(sys,'executable',str(self.base/moved/'Picker.exe')), \
-                     patch.object(sys,'frozen',True,create=True), \
-                     patch.object(Path,'cwd',return_value=self.base/moved):
-                    self.assertEqual(recommended_chrome_profile(),expected)
-                    self.assertEqual(PickerSettings.choose_chrome_profile(),expected)
-            self.assertFalse(expected.exists())
+    def test_frozen_profile_follows_moved_executable_unless_absolute_setting_is_saved(self):
+        local = self.base / 'per-user'
+        old_profile = local / 'CDP-Control-Picker' / 'Chrome-User-Data'
+        self.store.patch_browser({'chromeProfileDir': str(old_profile)})
+        with (patch.dict(os.environ, {'LOCALAPPDATA': str(local)}),
+              patch.object(sys, 'frozen', True, create=True),
+              patch.object(Path, 'cwd', return_value=self.base / 'unrelated-cwd')):
+            for moved in ('first-install', 'new-release'):
+                with patch.object(sys, 'executable', str(self.base / moved / 'Picker.exe')):
+                    expected = self.base / moved / 'CDP-Chrome-Profile'
+                    self.assertEqual(recommended_chrome_profile(), expected)
+                    self.assertEqual(PickerSettings.choose_chrome_profile(), expected)
+                    self.assertEqual(PickerSettings.choose_chrome_profile(self.store.load()['chromeProfileDir']), old_profile)
+                    self.assertFalse(expected.exists())
+        self.assertFalse(old_profile.exists())
 
     def test_profile_setting_survives_workspace_change_without_creating_browser_data(self):
         profile=self.base/'fixed-browser-data'

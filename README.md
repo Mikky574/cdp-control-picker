@@ -1,10 +1,10 @@
 # CDP控件采集器
 
-在自己已登录的Chrome里标注控件用途，交给ZCode先学习前端操作，再探索后端接口。悬停时显示右键命中框，Alt+滚轮或Alt+↑/↓选择内外层。控件每项一行，详情点“编辑”；发送状态持续保留。
+在自己已登录的 Chrome 里标注控件用途，交给 ZCode 在选中的页签做原生 CDP 探索。悬停时显示右键命中框，Alt+滚轮或 Alt+↑/↓ 选择内外层。控件每项一行，详情点“编辑”；发送状态持续保留。
 
-**当前源码新增命中预览、独立CDP技能和前端→后端两阶段学习，尚未发布为新安装包。** App 内版本仍为0.3.1；既有候选说明见 [v0.3.1-rc.5](docs/releases/v0.3.1-rc.5.md)，其验收不代表这次源码变更已发布。
+**当前候选为 v0.3.1-rc.10，App 内版本为 0.3.1。** 包含命中预览、原生 CDP 轻量探索、完整起始地址和独立服务交付流程。[更新说明](docs/releases/v0.3.1-rc.10.md)
 
-源码：[Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)。[0.3.0稳定版Latest](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.0)保留；RC与当前App能力见单独说明，不混用验收结果。
+下载 [v0.3.1-rc.10 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.10)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)，历史可用资产见 [所有发布](https://github.com/Mikky574/cdp-control-picker/releases)。
 
 ## 第一次怎样接入
 
@@ -17,7 +17,7 @@
 
 缺少浏览器或 CDP 时，见 [Chrome 与 CDP 部署说明](skills/cdp-picker-deploy/references/chrome-cdp.md)。已有可用端点直接复用，没端点可点「启动 Chrome」为专用窗口建立端点。9222 被其他程序占用时，可改用并保存 9223 等空闲本机端口。
 
-当前源码在「设置 → 学习工作区 → Chrome 资料目录」单独保存专用浏览器数据根。已保存目录优先，其次保留启动位置已有的旧目录，新用户才用 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`。移动程序或切换学习目录不改变已保存路径，不自动搬旧资料。日常Edge与专用Chrome登录不同；固定profile不保证解决Google风控，网站登录由本人在专用窗口完成。
+在「设置 → 学习工作区 → Chrome 资料目录」可指定专用浏览器数据根。已保存的绝对路径优先。留空时每次按实际程序位置计算，源码用仓库内的 `.local/CDP-Chrome-Profile`，便携版用 EXE 同级的 `CDP-Chrome-Profile`。程序运行位置和学习目录各自独立。移动程序后可在设置选择原专用目录继续使用已有登录，旧资料会保留在原处。网站登录由本人在专用 Chrome 窗口完成。
 
 细致说明：[人用部署图解](docs/deployment.html)。给AI部署：[部署技能](skills/cdp-picker-deploy/SKILL.md)。原生桥能力不足时明确提示，不自动升级桌面、不静默改走CLI或写索引。
 
@@ -25,7 +25,7 @@
 
 到 ZCode 的扩展专属项目打开本次任务。本机 4.0.0 的任务列表显示项目名为 `cdp-picker-bridge`。发送受理后，采集器请求 ZCode 打开原生会话；模型运行期间可查看首条消息和进度。
 
-首条可见消息会带网页标题、脱敏地址和控件用途摘要。新学习包由AI读取全部控件的轻量入口，运行器读取完整定位包；证据不足才扩读原卡。本地任务标签不强制改写ZCode标题，定位以这次打开的原生会话为准。
+首条可见消息给出控件数量和 `learning-input.json` 的实际位置，与“复制交接说明”的正文一致。轻量入口提供 `cdp.endpoint`、`cdp.targetId`、可安全提供的完整 `start.url`、任务和短控件选择表。ZCode 用本机端点连接精确页签。[原生 CDP 探索 Skill](skills/cdp-light-explore/SKILL.md)
 
 为页面填写的说明会随下一份控件合集一起交接，作为阅读背景。删除控件会移入本地回收区，过去导出的合集和已发送对话保留原来的内容。
 
@@ -41,11 +41,9 @@
 
 ## AI怎样理解控件
 
-新包taskIntent.actionPolicy=infer-from-purpose：人写用途，AI结合实际DOM、条件和预期推断读取/填写/点击等步骤。旧allowedActions只兼容保留，不阻挡新策略探索；旧无策略学习包仍按原动作约定，旧context-only仍只接收确认。
+新交接默认用 `light-explore-v1`。`start.url` 保留原问题、查询参数和片段；同源页面正常变化时，依据实际可见内容核对业务区域和对象。即使多个页签地址相同也按 `targetId` 连接。采集时的 selector 是线索，当前角色、名称、所在区域或业务键用于定位。每轮默认只读观察一次，返回候选、歧义或具体缺项。
 
-新包明确使用前端→后端两阶段计划：先核对页面、唯一定位和真实操作结果，再监听一次已理解的动作，关联实际接口并确认业务参数从当前浏览器哪里获取。只在接口与前端结果对照通过后优先复用；未确认的字段必需性与来源保留未知。填写可能自动保存，名称叫“查询”也不保证只读。
-
-learning/只沉淀必要的定位、输入来源、调用与结果判据，迭代小记写发现、修正和复测，原工具证据用路径引用。独立CDP技能处理连接、执行与防重，学习技能不重复其协议。当前直接查询入口限于浏览器内同源只读GET；其它方法可观察结构，调用仍需验证。声明顺序不是已经执行的证明。
+历史 `frontend-then-backend-v1`、`frontend-then-backend-v2` 沿用原约定。明确需要可复现验收时，另按[结构化验收 Skill](skills/cdp-browser-runtime/SKILL.md)使用项目运行器，验收证据留在本地。`context-only` 和旧无意图任务只接收资料。
 
 ## 用命令管理采集器浏览器
 
@@ -53,12 +51,14 @@ learning/只沉淀必要的定位、输入来源、调用与结果判据，迭�
 
 ```powershell
 python app.py --cli config show
-python app.py --cli config set --chrome 'C:\Path\To\Chrome\chrome.exe' --profile 'D:\Picker\Chrome-User-Data' --endpoint 'http://127.0.0.1:9224'
+python app.py --cli config set --chrome 'C:\Path\To\Chrome\chrome.exe' --profile 'D:\Picker\CDP-Chrome-Profile' --endpoint 'http://127.0.0.1:9224'
 python app.py --cli browser start
 python app.py --cli browser tabs
 ```
 
 程序可启动 `python app.py --cli serve`，通过该子进程的标准输入和输出交换 UTF-8 JSON，每行一个请求和回执。无需开 HTTP 端口。方法是 `config.get`、`config.set`、`browser.start` 和 `browser.tabs`。配置更新只接受 `chromeExe`、`chromeProfileDir` 和 `cdpEndpoint`，页签 URL 只返回脱敏后的地址。
+
+`config show` 的 `chromeProfileDir` 为空表示自动选择，`effectiveChromeProfileDir` 是当前计算出来的实际路径。用 `python app.py --cli config set --profile=` 恢复自动模式。
 
 ```json
 {"id":1,"method":"browser.tabs","params":{}}
@@ -68,9 +68,11 @@ python app.py --cli browser tabs
 
 ## 从采集验证到独立服务
 
-探索时，ZCode 使用 [网页学习技能](skills/cdp-learn-and-verify/SKILL.md) 和独立 CDP 执行技能，在采集包里保存最小证据和结论。需要交付独立服务时，使用 [后端交付技能](skills/cdp-service-delivery/SKILL.md) 把已验证能力做成专用进程、固定 HTTP 接口和调用技能。日常调用从服务库查入口，直接请求 HTTP。
+探索时，ZCode 使用原生 CDP 查看实时页签，在采集包里保存最小证据和结论。需要交付独立服务时，由已验证的前端结果及关联接口进入后端交付，准备专用进程、固定 HTTP 接口和调用技能。日常调用从服务库查入口，直接请求 HTTP。[网页学习技能](skills/cdp-learn-and-verify/SKILL.md) · [后端交付技能](skills/cdp-service-delivery/SKILL.md)
 
 本机服务库默认在用户 Documents 下的 `CDP-Service-Library`。每个成品存放到 `services/<id>/<version>/`，从 `registry.json` 查询入口、依赖和调用技能的实际位置。更新要先复测再登记新版本。项目源码的通用入口为 `python service_library.py publish --candidate <服务清单绝对路径>`，可加 `--root` 指定绝对库路径。
+
+本轮用隔离查询样例验证了同一 ZCode 对话从原生 CDP 四轮学习到独立服务的实现、登记和启动。独立进程连续业务调用、参数错误和上游故障恢复均通过。真实站点的登录态刷新和长期稳定性继续按目标站点验收。[验证记录](docs/cdp-picker-validation.md)
 
 ## ZCode 的 CLI 兼容诊断
 
@@ -84,6 +86,6 @@ CLI用于首次插件管理安装，独立CLI也保留兼容诊断；默认留�
 | 0.3.0 | 保留单行、Chrome和持续反馈，增加实际学习；动作可选，默认桌面捆绑CLI |
 | 0.3.1 | 保留学习、隐藏动作，默认原生桌面扩展接入；独立CLI保留诊断兼容 |
 
-技能按职责分开：[部署](skills/cdp-picker-deploy/SKILL.md)、[交接](skills/cdp-picker-handoff/SKILL.md)、[独立CDP执行](skills/cdp-browser-runtime/SKILL.md)、[两阶段学习](skills/cdp-learn-and-verify/SKILL.md)、[最小页面约定](skills/cdp-page-contract/SKILL.md)。原理见[学习图解](docs/cdp-learning.html)，范围见[当前限制](docs/known-issues.md)。
+技能按职责分开：[部署](skills/cdp-picker-deploy/SKILL.md)、[交接](skills/cdp-picker-handoff/SKILL.md)、[原生 CDP 探索](skills/cdp-light-explore/SKILL.md)、[结构化验收](skills/cdp-browser-runtime/SKILL.md)、[网页探索与按需验收](skills/cdp-learn-and-verify/SKILL.md)。原理见[学习图解](docs/cdp-learning.html)，范围见[当前限制](docs/known-issues.md)。
 
 普通主frame DOM适用，iframe/Shadow DOM/Canvas内部对象不承诺支持。Chrome与登录由本人维护；标注、profile、认证、桥token、完整会话和日志留本地，不进Git或发布包。原始证据、旧包和旧会话保留快照；未知动作不自动重发。

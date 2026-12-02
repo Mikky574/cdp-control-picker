@@ -7,6 +7,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import sys
 import uuid
 
 from workspace import atomic_write
@@ -42,9 +43,12 @@ def _settings_write_lock(path):
         yield
 
 
+def _local_app_data():
+    return Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
+
+
 def default_settings_path():
-    base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local')
-    return base / 'CDP-Control-Picker' / 'settings.json'
+    return _local_app_data() / 'CDP-Control-Picker' / 'settings.json'
 
 
 def documents_directory():
@@ -75,8 +79,12 @@ def recommended_workspace():
 
 
 def recommended_chrome_profile():
-    """A per-user browser data root independent of app and learning locations."""
-    return default_settings_path().parent / 'Chrome-User-Data'
+    """Choose the portable profile alongside this source checkout or executable."""
+    if getattr(sys, 'frozen', False):
+        parent = Path(sys.executable).resolve().parent
+    else:
+        parent = Path(__file__).resolve().parent / '.local'
+    return parent / 'CDP-Chrome-Profile'
 
 
 def validate_model(selection):
@@ -114,8 +122,8 @@ def clean_settings(value):
         profile = Path(result['chromeProfileDir']).expanduser()
         if not profile.is_absolute() or profile.parent == profile:
             raise SettingsError('Chrome 资料目录必须是专用目录的绝对路径，不能使用磁盘根。')
-        default_data = recommended_chrome_profile().parent.parent / 'Google' / 'Chrome' / 'User Data'
-        if profile.resolve() == default_data.resolve() or profile.resolve().is_relative_to(default_data.resolve()):
+        default_data = (_local_app_data() / 'Google' / 'Chrome' / 'User Data').resolve()
+        if profile.resolve().is_relative_to(default_data):
             raise SettingsError('请使用专用 Chrome 资料目录，不要选择日常 Chrome 的 User Data 或其中的 profile。')
     if 'cdpEndpoint' in value:
         try:
@@ -181,7 +189,6 @@ class PickerSettings:
         return recommended_workspace().resolve()
 
     @staticmethod
-    def choose_chrome_profile(saved=None, legacy=None):
+    def choose_chrome_profile(saved=None):
         if saved and str(saved).strip():return Path(saved).expanduser().resolve()
-        if legacy is not None and Path(legacy).is_dir():return Path(legacy).resolve()
         return recommended_chrome_profile().resolve()

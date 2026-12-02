@@ -137,6 +137,122 @@ class NativeDesktopHandoffTests(unittest.TestCase):
         self.assertLess(methods.index('open'),methods.index('wait'))
         self.assertEqual(methods.count('create'),1)
 
+    def test_new_native_learning_sends_exactly_the_copy_text(self):
+        url = 'https://example.test/orders?q=sample+question#results'
+        self.workspace.save_capture({'page': {'url': url, 'title': '采集时的订单页标题'},
+            'control': {'tagName': 'input'}, 'annotation': {'description': '输入订单号'}})
+        current = self.workspace.export_page_bundle(url, intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        compact = Path(current['bundlePath']).with_name('learning-input.json')
+        result = self.handoff().send(current)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(self.bridge.prompt, current['shortTask'])
+        self.assertIn(str(compact), self.bridge.prompt)
+        self.assertIn('原生 CDP', self.bridge.prompt)
+        self.assertIn('旧 selector 仅供参考', self.bridge.prompt)
+        self.assertNotIn('preflight', self.bridge.prompt)
+        self.assertNotIn('项目运行器', self.bridge.prompt)
+        self.assertNotIn('fixture-runtime.py', self.bridge.prompt)
+        self.assertNotIn('查询订单', self.bridge.prompt)
+        self.assertNotIn('采集时的订单页标题', self.bridge.prompt)
+        self.assertNotIn('页面：', self.bridge.prompt)
+        self.assertNotIn('context.md', self.bridge.prompt)
+        self.assertNotIn('page-bundle.json', self.bridge.prompt)
+        self.assertNotIn('https://example.test/orders', self.bridge.prompt)
+        model_input = compact.read_text(encoding='utf-8')
+        self.assertIn('查询订单', model_input)
+        self.assertNotIn('fixture-runtime.py', model_input)
+        compact_payload = json.loads(model_input)
+        self.assertNotIn('bundleRef', compact_payload)
+        self.assertEqual(compact_payload['start'], {'mode': 'exact-url', 'url': url})
+        self.assertEqual(compact_payload['cdp'], {'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'})
+        self.assertEqual(set(compact_payload['learning']), {'explorationSkillRef'})
+
+    def test_old_compact_plan_keeps_deterministic_prompt(self):
+        old = self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        bundle_path = Path(old['bundlePath'])
+        payload = json.loads(bundle_path.read_text(encoding='utf-8'))
+        payload['taskIntent']['learningPlan'] = 'frontend-then-backend-v2'
+        bundle_path.write_text(json.dumps(payload), encoding='utf-8')
+        small_path = bundle_path.with_name('learning-input.json')
+        small = json.loads(small_path.read_text(encoding='utf-8'))
+        small['taskIntent']['learningPlan'] = 'frontend-then-backend-v2'
+        small.pop('cdp')
+        small['bundleRef'] = 'page-bundle.json'
+        small['learning'] = {'runtimeSkillRef': payload['learning']['runtimeSkillRef']}
+        small_path.write_text(json.dumps(small), encoding='utf-8')
+        result = self.handoff().send(old)
+        self.assertEqual(result['status'], 'completed')
+        self.assertIn('preflight', self.bridge.prompt)
+        self.assertNotIn('原生 CDP', self.bridge.prompt)
+        self.assertIn('页面：未提供标题', self.bridge.prompt)
+
+    def test_new_learning_stops_before_model_if_the_compact_input_is_missing(self):
+        current = self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        Path(current['bundlePath']).with_name('learning-input.json').unlink()
+        with self.assertRaisesRegex(HandoffError, '精简输入'):
+            self.handoff().send(current)
+        self.assertEqual(self.bridge.calls, [])
+
+    def test_native_summary_reads_the_final_public_reply_across_message_pages(self):
+        def read_session(session_id, *, cursor=None):
+            self.assertEqual(session_id, self.bridge.created['session']['sessionId'])
+            reply = {'view': 'messages', 'session': self.bridge.created['session']}
+            if cursor is None:
+                messages = [
+                    {'role': 'user', 'text': self.bridge.prompt},
+                    {'role': 'assistant', 'text': '准备读取资料。' * 100},
+                    *({'role': 'tool', 'text': '工具结果'} for _ in range(98)),
+                ]
+                return {**reply, 'messages': messages, 'nextCursor': 'msg_progress_end'}
+            self.assertEqual(cursor, 'msg_progress_end')
+            return {**reply, 'messages': [
+                {'role': 'assistant', 'text': '已完成最终验证。\n记录已保存。'},
+                {'role': 'assistant', 'text': '   '},
+                {'role': 'assistant', 'text': '隐藏文本', 'hidden': True},
+                {'role': 'user', 'text': '随后另一个问题'},
+                {'role': 'assistant', 'text': '其它轮次结果'},
+            ], 'nextCursor': 'msg_later_end'}
+
+        with patch.object(self.bridge, 'read_session', side_effect=read_session) as read:
+            result = self.handoff().send(self.bundle)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['responseSummary'], '已完成最终验证。 记录已保存。')
+        self.assertEqual(read.call_args_list[0].kwargs, {})
+        self.assertEqual(read.call_args_list[1].kwargs, {'cursor': 'msg_progress_end'})
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(sum(method == 'create' for method, _ in self.bridge.calls), 1)
+
+    def test_incomplete_native_message_pages_do_not_publish_progress_as_final(self):
+        for problem in ('repeated', 'invalid', 'wrong-session', 'empty', 'limit'):
+            with self.subTest(problem=problem):
+                def read_session(session_id, *, cursor=None):
+                    reply = {'view': 'messages', 'session': self.bridge.created['session']}
+                    if cursor is None:
+                        return {**reply, 'messages': [
+                            {'role': 'user', 'text': self.bridge.prompt},
+                            {'role': 'assistant', 'text': '准备读取资料。'},
+                        ], 'nextCursor': {} if problem == 'invalid' else 'msg_fixture_next'}
+                    if problem == 'wrong-session':
+                        reply['session'] = {'sessionId': 'sess_other_fixture'}
+                    if problem == 'empty':
+                        return {**reply, 'messages': []}
+                    return {**reply, 'messages': [
+                        {'role': 'assistant', 'text': '不能当作最终结果'},
+                    ], 'nextCursor': 'msg_fixture_next'}
+
+                with (patch.object(self.bridge, 'read_session', side_effect=read_session),
+                      patch.object(ZCodeHandoff, 'NATIVE_SUMMARY_PAGE_LIMIT', 1 if problem == 'limit' else 3)):
+                    result = self.handoff(discovery_path=self.root / (problem + '.json')).send(self.bundle)
+                self.assertEqual(result['status'], 'completed')
+                self.assertTrue(result['nativeCompleted'])
+                self.assertEqual(result['responseSummary'], '')
+
     def test_native_identity_does_not_reuse_legacy_cli_receipt_and_exact_repeat_is_cached(self):
         legacy_fingerprint=inspect_handoff(self.root,self.bundle)['fingerprint']
         result=self.handoff().send(self.bundle)
@@ -509,6 +625,23 @@ class BackgroundHandoffTests(unittest.TestCase):
         self.assertNotEqual(current['requestId'], old['requestId'])
         self.assertTrue(self.handoff().send(self.bundle)['duplicate'])
         self.assertEqual(len(self.server.calls), 2)
+
+    def test_new_compact_plan_does_not_reuse_the_v1_receipt(self):
+        self.learning_bundle()
+        path = Path(self.bundle['bundlePath'])
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        payload['taskIntent'].update(actionPolicy='infer-from-purpose', learningPlan='frontend-then-backend-v1')
+        path.write_text(json.dumps(payload), encoding='utf-8')
+        old = self.handoff().send(self.bundle)
+        self.assertIn('context.md', self.server.calls[0]['content'])
+        current = self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        self.assertTrue(inspect_handoff(self.root, current)['canSubmit'])
+        result = self.handoff().send(current)
+        self.assertNotEqual(result['fingerprint'], old['fingerprint'])
+        self.assertIn('learning-input.json', self.server.calls[1]['content'])
+        self.assertTrue(self.handoff().send(current)['duplicate'])
 
     def test_unknown_learning_plan_stops_before_model(self):
         self.learning_bundle()

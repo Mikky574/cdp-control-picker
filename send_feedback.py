@@ -107,6 +107,13 @@ class SendFeedback:
         self._native_persisted_session = None
         return True
 
+    def use_verified_revision(self, revision):
+        if self.active:
+            if self.phase == 'preparing' and revision is not None:
+                self.current_revision = self.revision = revision
+        else:
+            self.select(revision)
+
     def progress(self, phase, message, details=None):
         if self.active:
             self.phase = str(phase or 'running')

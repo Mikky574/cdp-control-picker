@@ -19,7 +19,7 @@ CDP 是 Chrome 的本机调试入口。ZCode 连接桥与 Chrome 需要分别验
 ## 固定专用登录资料
 
 - 当前源码把专用浏览器资料目录单独保存为 `chromeProfileDir`。在「设置 → 学习工作区 → Chrome 资料目录」查看或选择，点「保存并完成」持久保存；它与Chrome程序路径、学习资料目录各自独立。选择后只用于新启动的浏览器，不改变已复用端点的资料身份。
-- 选择顺序是已保存的目录、当前启动位置能找到的旧 `CDP-Chrome-Profile`，最后才用新默认 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`。旧目录原地保留，不自动复制或移动。曾经移动程序、旧目录未保存时，在设置里明确选择原专用目录，再启动；不要因为新位置没登录而删除旧资料。
+- 已保存的绝对目录优先。留空时按实际程序文件的位置自动计算，源码用仓库内的 `.local/CDP-Chrome-Profile`，便携版用 EXE 同级的 `CDP-Chrome-Profile`。移动程序时旧资料保留在原处，需要复用它时在设置里选择原专用目录再启动。
 - 这里的「Chrome 资料目录」是 `--user-data-dir` 根目录，不是其中的 `Default` 子目录。启动时不强制 `--profile-directory=Default`，沿用该专用浏览器已有的profile选择；可在 `chrome://version` 核对实际 Profile Path。不要选日常Chrome的默认 `User Data` 或其子目录。
 - 在这个专用Chrome里本人登录网站，后续沿用同一目录。日常Edge和专用Chrome是不同浏览器会话，Edge里已登录不代表Chrome已登录。换电脑时在目标机自行登录；程序、网页标注和浏览器资料是三类不同文件。
 - 复用他人创建的 CDP 时，以现有 Chrome 窗口和实际账号为准。入口可达只证明 Chrome 会响应，不能识别账号或说明网站已经登录。
@@ -33,10 +33,11 @@ CDP 是 Chrome 的本机调试入口。ZCode 连接桥与 Chrome 需要分别验
 2. 专用窗口打开获准的页面后，采集器点「刷新」，选页，开启采集。在虚构或获准页面右键保存一个控件并核对 selector 的实际匹配数。HTTP 通过但采集失败时，检查地址、选中的页签和 WebSocket 握手，把浏览器连通与页面登录分开排查。
 3. 准备失败看便携包根目录 `Chrome-Setup-Result.json`。检查 Google 下载域名能否访问、目录写权限及磁盘空间。官方包下载和解压期间会同时占用 ZIP 与展开文件，建议预留 1 GB。已有完整目录时程序复用。已有不完整目录时先保留并移到另一处，再重新准备。
 
-需要手工起专用实例时，用 PowerShell 传入实际路径。已有保存的专用资料目录时沿用它；下方LocalAppData路径仅是新用户默认示例。浏览器启动后，采集器填写相同端口，并核对当前实际profile。
+需要手工启动专用实例时，用 PowerShell 传入实际路径。已有保存的专用资料目录时沿用它。下例使用便携版 EXE 同级的默认目录。浏览器启动后，采集器填写相同端口，并核对实际使用的 profile。
 
 ```powershell
-$chromeProgram = 'D:\CDP-Picker\optional-dependencies\chrome-win64\chrome.exe'
-$chromeProfile = Join-Path $env:LOCALAPPDATA 'CDP-Control-Picker\Chrome-User-Data'
+$pickerDir = 'D:\CDP-Picker'
+$chromeProgram = Join-Path $pickerDir 'optional-dependencies\chrome-win64\chrome.exe'
+$chromeProfile = Join-Path $pickerDir 'CDP-Chrome-Profile'
 & $chromeProgram --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--user-data-dir=$chromeProfile" --no-first-run --no-default-browser-check
 ```

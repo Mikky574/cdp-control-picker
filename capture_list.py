@@ -58,8 +58,8 @@ class CaptureList(ttk.Frame):
     """Single-select, single-line rows with edit and an overflow menu.
 
     Callbacks receive capture IDs; move also receives -1 or +1. ``cards`` is
-    retained as a compatibility name for row widget references. Descriptions
-    and action tags belong to the editor and are never rendered in this list.
+    retained as a compatibility name for row widget references. The selected
+    row has a one-line purpose preview below the scrollable list.
     """
 
     def __init__(self, parent, on_select, on_edit, on_delete, on_move, sanitizer=None):
@@ -96,11 +96,16 @@ class CaptureList(ttk.Frame):
         self.content_frame = tk.Frame(self.canvas, background=_BACKGROUND, borderwidth=0)
         self.content_frame.columnconfigure(0, weight=1)
         self._window = self.canvas.create_window(0, 0, anchor="nw", window=self.content_frame, width=1)
-        self._empty = tk.Label(self.content_frame, text="暂无本页控件", font=self.body_font,
+        self._empty = tk.Label(self.content_frame, text="先选择网页", font=self.body_font,
                                foreground="#66758a", background=_BACKGROUND,
                                anchor="center", borderwidth=0, padx=0, pady=self._vertical_pad)
         self._empty.grid(row=0, column=0, sticky="ew")
+        self.preview = tk.Label(self, font=self.body_font, foreground="#526780", background=_BACKGROUND,
+                                anchor="w", borderwidth=0, padx=0, pady=0, width=1)
+        self.preview.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(self._vertical_pad, 0))
+        self.preview.grid_remove()
         self.canvas.bind("<Configure>", self._schedule_reflow, add="+")
+        self.preview.bind("<Configure>", self._schedule_reflow, add="+")
         self.content_frame.bind("<Configure>", self._content_changed, add="+")
         self.bind("<<ThemeChanged>>", self._schedule_reflow, add="+")
         for widget in (self, self.canvas, self.content_frame, self.scrollbar, self._empty):
@@ -131,6 +136,9 @@ class CaptureList(ttk.Frame):
         except Exception:
             return "内容暂不可用"
 
+    def set_empty_text(self, text):
+        self._empty.configure(text=text)
+
     def set_records(self, records, selected_id=None):
         previous = self._selected
         filtered, seen = [], set()
@@ -159,6 +167,8 @@ class CaptureList(ttk.Frame):
             self._create_card(record, index)
         selected = selected_id if selected_id in self.cards else previous if previous in self.cards else next(iter(self.cards), None)
         self._selected = None
+        if selected is None:
+            self.preview.grid_remove()
         self._apply_viewport()
         self.select(selected)
         self._apply_button_states()
@@ -170,6 +180,7 @@ class CaptureList(ttk.Frame):
         control = record.get("control") if isinstance(record.get("control"), dict) else {}
         name = annotation.get("name") or control.get("name") or control.get("accessibleName") or control.get("text") or capture_id
         title = " ".join(self._safe(name).split()) or capture_id
+        purpose = self._safe(annotation.get("description") or "").strip()
         frame = tk.Frame(self.content_frame, background=_ROW, borderwidth=0,
                          highlightthickness=0, height=self._row_height, width=1,
                          padx=self._pad, pady=self._vertical_pad)
@@ -203,7 +214,7 @@ class CaptureList(ttk.Frame):
         menu.add_command(label="删除", command=lambda: self._action("delete", capture_id))
         self.cards[capture_id] = {"frame": frame, "badge": badge, "title": heading,
                                   "buttons": {"edit": edit, "more": more}, "menu": menu,
-                                  "index": index, "titleText": title}
+                                  "index": index, "titleText": title, "purpose": purpose}
         for widget in (frame, badge, heading):
             widget.bind("<Button-1>", lambda _event, key=capture_id: self._choose(key), add="+")
         heading.bind("<Double-Button-1>", lambda _event, key=capture_id: self._action("edit", key), add="+")
@@ -230,6 +241,16 @@ class CaptureList(ttk.Frame):
         if self._select_job is not None:
             self.after_cancel(self._select_job)
         self._select_job = self.after_idle(self._see_selected)
+        self._update_preview()
+
+    def _update_preview(self):
+        card = self.cards.get(self._selected)
+        if card is None:
+            self.preview.grid_remove()
+            return
+        text = "用途 · " + card["purpose"] if card["purpose"] else "此控件尚未填写用途"
+        self.preview.configure(text=_single_line_name(text, self.body_font, self.winfo_width()))
+        self.preview.grid(pady=(self._vertical_pad, 0))
 
     def _choose(self, capture_id):
         if not self._busy:
@@ -315,6 +336,7 @@ class CaptureList(ttk.Frame):
             width = max(1, self.canvas.winfo_width())
             self.canvas.itemconfigure(self._window, width=width)
             self._empty.configure(pady=self._vertical_pad)
+            self._update_preview()
             for card in self.cards.values():
                 card["frame"].configure(height=self._row_height, padx=self._pad, pady=self._vertical_pad)
                 card["badge"].grid_configure(padx=(0, self._gap))

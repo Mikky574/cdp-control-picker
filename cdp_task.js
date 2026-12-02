@@ -24,11 +24,29 @@ function runCdpTask(task) {
   const enabled = element => !element.matches(':disabled') && element.getAttribute('aria-disabled') !== 'true' && !element.readOnly;
   const roleCandidates = 'button,a,input,textarea,select,[role]';
   const evidence = element => ({tagName: element.tagName.toLowerCase(), role: role(element), roleSource: 'dom-role-hint', name: name(element), nameSource: 'dom-label-hint', visible: visible(element), enabled: enabled(element), ...(element.matches('input,textarea,select') && !sensitive(element) ? {hasValue: Boolean(element.value)} : {})});
+  function visibleText() {
+    const chunks = []; let total = 0; let truncated = false;
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const parent = walker.currentNode.parentElement;
+      if (!parent || parent.closest('script,style,noscript,template,input,textarea,select,option,[contenteditable],#__cdp_control_picker_root__,[hidden]') || !visible(parent)) continue;
+      const value = compact(walker.currentNode.textContent, 3001);
+      if (!value) continue;
+      if (total + value.length + 1 > 3000) { chunks.push(value.slice(0, Math.max(0, 3000 - total - 1))); truncated = true; break; }
+      chunks.push(value); total += value.length + 1;
+    }
+    return {text: chunks.join('\n').slice(0, 3000), truncated};
+  }
+  const matchVisibleText = expected => {
+    const current = visibleText();
+    return {matched: compact(current.text, 3000).includes(expected), truncated: current.truncated};
+  };
   const businessAttributes = ['data-order-id', 'data-record-id', 'data-row-id', 'data-item-id', 'data-key'];
   const strategyOf = candidate => candidate.strategy || candidate.type || 'css';
   const valueOf = candidate => candidate.value || candidate.selector;
   const strongLocator = candidate => strategyOf(candidate) === 'id' || strategyOf(candidate) === 'role' ||
     strategyOf(candidate) === 'css' && typeof valueOf(candidate) === 'string' && /#|\[[\w:-]+\s*=/.test(valueOf(candidate));
+  const comparableRole = value => value === 'searchbox' ? 'textbox' : value;
   const cssString = value => '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\n\r\f]/g, character => '\\' + character.charCodeAt(0).toString(16) + ' ') + '"';
   function businessScopes(control, candidates) {
     const scopes = new Set();
@@ -74,8 +92,13 @@ function runCdpTask(task) {
     const capturedName = compact(control.domNameHint || control.labelHint || control.text || control.accessibleName);
     const capturedRole = typeof control.role === 'string' ? control.role : control.role && control.role.value;
     const expectedRole = capturedRole || ({a: 'link', button: 'button'}[String(control.tagName || '').toLowerCase()]);
+    const originalRole = comparableRole(expectedRole);
+    const identityName = ['input', 'textarea', 'select'].includes(control.tagName) ? compact(control.labelHint) : capturedName;
+    const checkName = task.workflowVersion === 'frontend-then-backend-v2' && identityName &&
+      ['button', 'textbox', 'combobox', 'checkbox', 'radio'].includes(originalRole);
+    const nameFallback = checkName ? {strategy: 'role', role: originalRole, name: identityName} : null;
     const observations = [];
-    for (const candidate of candidates) {
+    for (const candidate of nameFallback ? [...candidates, nameFallback] : candidates) {
       if (!candidate || typeof candidate !== 'object') continue;
       const strategy = strategyOf(candidate);
       const value = valueOf(candidate);
@@ -94,7 +117,8 @@ function runCdpTask(task) {
         else if (strategy === 'role' && typeof candidate.role === 'string' && typeof candidate.name === 'string') {
           if (candidate.scope !== undefined && (typeof candidate.scope !== 'string' || !candidate.scope.trim() || candidate.scope.length > 1500)) throw Error('invalid scope');
           const range = document.querySelectorAll(candidate.scope === undefined ? roleCandidates : candidate.scope);
-          matches = [...range].filter(element => role(element) === candidate.role && name(element) === candidate.name);
+          matches = [...range].filter(element => (candidate === nameFallback ? comparableRole(role(element)) : role(element)) === candidate.role && name(element) === candidate.name &&
+            (candidate !== nameFallback || [...scopes].every(scope => element.closest(scope))));
         }
         else { observations.push({locator, status: 'invalid-locator'}); continue; }
       } catch (_) { observations.push({locator, status: 'invalid-locator'}); continue; }
@@ -112,6 +136,9 @@ function runCdpTask(task) {
         observations[observations.length - 1].status = 'tag-mismatch'; continue;
       }
       if (sensitive(element)) return {captureId: item.captureId, status: 'sensitive', locator, matchCount: 1, candidateEvidence: observations};
+      if (checkName && (comparableRole(role(element)) !== originalRole || name(element) !== identityName)) {
+        observations[observations.length - 1].status = 'identity-mismatch'; continue;
+      }
       if (scopes.some(scope => !element.closest(scope))) {
         observations[observations.length - 1].status = 'identity-mismatch'; continue;
       }
@@ -233,23 +260,28 @@ function runCdpTask(task) {
       if (!selected.length && Object.prototype.hasOwnProperty.call(task, 'captureId')) return blocked('capture-not-found', '控件不在本包范围内。');
       return {status: 'completed', actionAttempted: false, controls: selected.map(item => publicControl(locate(item)))};
     }
+    if (task.operation === 'preflight') {
+      const controls = task.captures.map(item => {
+        const found = locate(item);
+        if (found.status !== 'located') return {captureId: item.captureId, status: found.status};
+        const status = found.visible && found.enabled ? 'ready' : 'unavailable';
+        return {captureId: item.captureId, status, locator: found.locator,
+          tagName: found.tagName, visible: found.visible, enabled: found.enabled};
+      });
+      const counts = {};
+      for (const control of controls) counts[control.status] = (counts[control.status] || 0) + 1;
+      const outcome = counts.ready === controls.length && !task.truncated ? 'ready' : 'check-controls';
+      return {status: 'completed', actionAttempted: false, controls,
+        evidence: {preflight: {outcome, counts, checked: controls.length, truncated: task.truncated}}};
+    }
+    if (task.operation === 'match-visible-text') {
+      return {status: 'completed', actionAttempted: false, evidence: matchVisibleText(task.expectedText)};
+    }
     if (task.operation === 'discover-controls') {
       if (['captureId', 'regionSelector', 'peerSelector'].some(key => Object.prototype.hasOwnProperty.call(task, key))) return discoverFromSample();
       return {status: 'completed', actionAttempted: false, ...discover()};
     }
-    if (task.operation === 'read-page') {
-      const chunks = []; let total = 0; let truncated = false;
-      const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const parent = walker.currentNode.parentElement;
-        if (!parent || parent.closest('script,style,noscript,template,input,textarea,select,option,[contenteditable],#__cdp_control_picker_root__,[hidden]') || !visible(parent)) continue;
-        const value = compact(walker.currentNode.textContent, 3001);
-        if (!value) continue;
-        if (total + value.length + 1 > 3000) { chunks.push(value.slice(0, Math.max(0, 3000 - total - 1))); truncated = true; break; }
-        chunks.push(value); total += value.length + 1;
-      }
-      return {status: 'completed', actionAttempted: false, evidence: {text: chunks.join('\n').slice(0, 3000), truncated}};
-    }
+    if (task.operation === 'read-page') return {status: 'completed', actionAttempted: false, evidence: visibleText()};
     const item = task.captures.find(item => item.captureId === task.captureId);
     if (!item) return blocked('capture-not-found', '控件不在本包范围内。');
     const found = locate(item);
@@ -264,6 +296,7 @@ function runCdpTask(task) {
       result.text = element.matches('input,textarea,select,[contenteditable]') ? '' : compact(element.innerText || element.textContent, 1500);
       return {status: 'completed', actionAttempted: false, evidence: result};
     }
+    if (task.expectedText) result._readbackBaseline = matchVisibleText(task.expectedText);
     if (action === 'fill') {
       if (!element.matches('input,textarea') || typeof task.value !== 'string') return blocked('invalid-fill', '只支持已明确参数的普通输入框。');
       const descriptor = Object.getOwnPropertyDescriptor(element.tagName.toLowerCase() === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value');

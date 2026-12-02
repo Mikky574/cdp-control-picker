@@ -47,7 +47,7 @@ AI核查安装时使用同一安全解析CLI argv、同一资料cwd，等价顺�
 
 原生`createSession`由Host创建并单次首发，返回真实SID与operation；立即持久报告native-processing/nativeAccepted，再`openSession`导航，随后wait精确operation。资料、SID和operation关联持久记录，不以标题相同代替身份。用户在ZCode的扩展专属项目打开该任务并继续，而不是去CLI终端找一份独立聊天。
 
-首条可见消息附网页标题/脱敏地址和控件摘要，但模型仍必须读完整context与页面包。本地任务标签不通过renameRPC强制GUI标题，定位用原生会话与导航回执；摘要列出的顺序也不等于已执行。
+`light-explore-v1` 的首条可见消息与“复制交接说明”正文一致，指向本次 `learning-input.json`。模型读取精简入口中的 CDP 端点、页签 ID、起始地址和控件意图，再按原生探索 Skill 查看实时页面。完整采集包留作本地快照，按需查证。本地任务标签不通过 renameRPC 强制 GUI 标题，定位用原生会话与导航回执。历史学习计划保留原交接方式。
 
 | 回执 | 可说什么 |
 |---|---|

@@ -21,14 +21,13 @@ class PickerCliTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name)
         self.settings = PickerSettings(self.base / 'settings.json')
-        self.legacy = self.base / 'legacy-profile'
         self.saved = self.settings.save({'schemaVersion': 1, 'workspaceDir': str(self.base / 'learning'),
             'chromeExe': '', 'desktopBridgeFile': str(self.base / 'discovery.json'), 'zcodeCli': 'fixture-cli',
             'modelSelection': {'providerId': 'fixture-provider', 'modelId': 'fixture-model'}})
 
     def dispatch(self, method='config.get', params=None, **extra):
         return cli.dispatch({'id': 'fixture', 'method': method, 'params': {} if params is None else params,
-                             **extra}, self.settings, legacy_profile=self.legacy)
+                             **extra}, self.settings)
 
     def main(self, args, stdin=None):
         output = io.StringIO()
@@ -37,15 +36,37 @@ class PickerCliTests(unittest.TestCase):
         return code, [json.loads(line) for line in output.getvalue().splitlines()]
 
     def test_get_reports_only_browser_fields_and_never_creates_or_migrates_profile(self):
-        self.legacy.mkdir()
-        result = self.dispatch()['result']
+        picked = self.base / 'portable-install'
+        with (patch.object(sys, 'frozen', True, create=True),
+              patch.object(sys, 'executable', str(picked / 'Picker.exe'))):
+            result = self.dispatch()['result']
         self.assertEqual(set(result), {'chromeExe', 'chromeProfileDir', 'effectiveChromeProfileDir', 'cdpEndpoint'})
-        self.assertEqual(result['effectiveChromeProfileDir'], str(self.legacy.resolve()))
+        self.assertEqual(result['chromeProfileDir'], '')
+        self.assertEqual(result['effectiveChromeProfileDir'], str(picked / 'CDP-Chrome-Profile'))
         self.assertEqual(result['cdpEndpoint'], 'http://127.0.0.1:9222')
         self.assertNotIn('fixture-provider', json.dumps(result))
         self.assertNotIn('discovery.json', json.dumps(result))
-        self.assertEqual(list(self.legacy.iterdir()), [])
+        self.assertFalse(picked.exists())
         self.assertFalse((self.base / 'learning').exists())
+
+    def test_cli_empty_profile_resets_override_and_tracks_executable_location(self):
+        fixed = self.base / 'old-fixed-profile'
+        self.settings.patch_browser({'chromeProfileDir': str(fixed)})
+        first_install = self.base / 'original-install'
+        with (patch.object(sys, 'frozen', True, create=True),
+              patch.object(sys, 'executable', str(first_install / 'Picker.exe'))):
+            self.assertEqual(self.dispatch()['result']['effectiveChromeProfileDir'], str(fixed))
+            code, rows = self.main(['config', 'set', '--profile', ''])
+            self.assertEqual(code, 0)
+            self.assertEqual(rows[0]['result']['chromeProfileDir'], '')
+            self.assertEqual(rows[0]['result']['effectiveChromeProfileDir'], str(first_install / 'CDP-Chrome-Profile'))
+        moved = self.base / 'moved-install'
+        with (patch.object(sys, 'frozen', True, create=True),
+              patch.object(sys, 'executable', str(moved / 'Picker.exe'))):
+            self.assertEqual(self.dispatch()['result']['effectiveChromeProfileDir'], str(moved / 'CDP-Chrome-Profile'))
+        self.assertEqual(self.settings.load()['chromeProfileDir'], '')
+        self.assertFalse(first_install.exists())
+        self.assertFalse(moved.exists())
 
     def test_set_preserves_unrelated_settings_and_rejects_corrupt_file_without_overwrite(self):
         profile = self.base / 'new persistent profile'

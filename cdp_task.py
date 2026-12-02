@@ -9,16 +9,18 @@ import re
 import time
 from urllib.parse import unquote, urlsplit
 
-from cdp_client import CDPClient, CDPProtocolError, validate_endpoint
+from cdp_client import CDPClient, CDPError, CDPProtocolError, validate_endpoint
 from cdp_network import NetworkJobError, navigation_url_hash, observe_network, prepare_query, query_expression
-from workspace import atomic_write, page_identity, safe_url, sanitize_text
+from workspace import atomic_write, page_identity, restorable_page_url, safe_url, sanitize_text
 from zcode_handoff import HandoffError, workspace_lock
 
 
 SCRIPT = Path(__file__).with_suffix('.js')
 _HASH = re.compile(r'[a-f0-9]{64}\Z')
 _ACTIONS = {'read', 'click', 'fill', 'select', 'check'}
-_OPERATIONS = {'ensure-page', 'inspect', 'discover-controls', 'read-page', 'act', 'observe-network', 'query-json'}
+_OPERATIONS = {'ensure-page', 'preflight', 'inspect', 'discover-controls', 'read-page', 'act', 'observe-network', 'query-json'}
+_PREFLIGHT_LIMIT = 12
+_PREFLIGHT_ANNOTATION_KEYS = {'name', 'description', 'preconditions', 'expectedResult', 'postconditions'}
 _RESEARCH_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,47}\Z')
 _REGION_SELECTOR_LIMIT = 512
 _LIVE_PAGE = '(() => ({url: location.href, title: document.title, ready: document.readyState}))()'
@@ -80,6 +82,96 @@ def _fingerprint(url):
     return hashlib.sha256(url.encode('utf-8')).hexdigest()
 
 
+def _preflight_probe(client, expression, reopened):
+    outcome = _eval(client, expression)
+    if not reopened:
+        return outcome
+    # A newly opened page can have a ready document before its controls settle.
+    deadline = time.monotonic() + 1.5
+    while (remaining := deadline - time.monotonic()) > 0 and outcome.get('status') == 'completed':
+        if not any(control.get('status') in {'not-found', 'unavailable'} for control in outcome.get('controls', [])):
+            break
+        time.sleep(min(0.15, remaining))
+        outcome = _eval(client, expression, timeout=1)
+    return outcome
+
+
+def _include_preflight_goal(observed, captures, page_note):
+    if observed.get('status') != 'completed':
+        return
+    annotations = {item['captureId']: item['capture'].get('annotation') for item in captures}
+    for control in observed.get('controls', []):
+        annotation = annotations.get(control.get('captureId'))
+        if isinstance(annotation, dict):
+            control['annotation'] = {key: annotation[key] for key in annotation if key in _PREFLIGHT_ANNOTATION_KEYS}
+    if isinstance(page_note, str) and page_note:
+        observed['evidence']['preflight']['pageNote'] = page_note
+
+
+def _readback_options(job):
+    if 'readback' not in job:
+        return None
+    spec = job['readback']
+    if (job['operation'] != 'act' or job.get('action') == 'read' or not isinstance(spec, dict)
+            or spec.keys() - {'containsText', 'timeoutMs'}):
+        raise TaskBlocked('invalid-readback', '结果检查只用于带明确文字判据的操作。')
+    phrase = spec.get('containsText')
+    timeout = spec.get('timeoutMs', 1500)
+    if (not isinstance(phrase, str) or not 1 <= len(phrase) <= 240 or not phrase.strip()
+            or any(ord(character) < 32 or ord(character) == 127 or 0xD800 <= ord(character) <= 0xDFFF for character in phrase)
+            or type(timeout) is not int or not 100 <= timeout <= 5000):
+        raise TaskBlocked('invalid-readback', '结果文字需要 1 至 240 字符，检查时限为 100 至 5000 毫秒。')
+    return ' '.join(phrase.split()), timeout
+
+
+def _check_readback(client, script, live_url, options, observed):
+    evidence = observed.get('evidence')
+    baseline = evidence.pop('_readbackBaseline', None) if isinstance(evidence, dict) else None
+    if observed.get('status') != 'completed' or not evidence or not evidence.get('actionDispatched'):
+        return 'action-not-dispatched'
+    if not isinstance(baseline, dict) or type(baseline.get('matched')) is not bool:
+        return 'baseline-unavailable'
+    if baseline['matched']:
+        return 'present-before-action'
+    if baseline.get('truncated') is not False:
+        return 'baseline-unavailable'
+    if observed.get('_pageLocation', {}).get('url') != live_url:
+        return 'route-changed'
+    expected_text, timeout = options
+    parameters = {'operation': 'match-visible-text', 'expectedLiveUrl': live_url, 'expectedText': expected_text}
+    expression = '(' + script + ')(' + json.dumps(parameters, ensure_ascii=True) + ')'
+    deadline = time.monotonic() + timeout / 1000
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            check = _eval(client, expression, timeout=max(0.1, min(remaining, 1)))
+        except (TaskBlocked, CDPError, TimeoutError):
+            return 'readback-unavailable'
+        if check.get('_pageLocation', {}).get('url') != live_url:
+            return 'route-changed'
+        if check.get('status') != 'completed':
+            return 'readback-unavailable'
+        if (check.get('evidence') or {}).get('matched') is True:
+            return 'verified'
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    return 'not-observed'
+
+
+def _act_with_observation(client, live_url, dispatch):
+    action_result = None
+
+    def on_ready():
+        nonlocal action_result
+        action_result = dispatch()
+
+    try:
+        traffic = observe_network(client, live_url, 3000, on_ready, include_response_schema=True)
+    except (CDPError, NetworkJobError):
+        if action_result is None:
+            raise
+        return action_result, {'status': 'unavailable'}
+    return action_result, {'status': traffic['status'], **traffic['evidence']}
+
+
 def _page_target(client, binding_path, binding, target_id, expected_hash):
     pages = client.list_pages()
     matches = [page for page in pages if page.get('id') == target_id]
@@ -106,7 +198,32 @@ def _known_web_page(url):
     raise TaskBlocked('unsafe-reopen-url', '网址必须是已知、无凭证的 HTTP(S) 页面网址。')
 
 
-def _reopen_address(job, expected_page, initial_hash):
+def _validate_recovery(connection, expected_page, initial_hash):
+    if 'recovery' not in connection:
+        return None  # Previous bundles keep their established recovery contract.
+    recovery = connection['recovery']
+    if recovery == {'mode': 'live-tab-only'}:
+        return recovery
+    if isinstance(recovery, dict) and set(recovery) == {'mode', 'url', 'urlSha256'}:
+        url = restorable_page_url(recovery['url'])
+        if (recovery['mode'] == 'exact-url' and url is not None and recovery['urlSha256'] == initial_hash
+                and _fingerprint(url) == initial_hash and page_identity(url) == expected_page):
+            return recovery
+    raise TaskBlocked('invalid-page-recovery', '学习包的原始恢复地址与所选页面身份不一致，请重新复制交接。')
+
+
+def _reopen_address(job, expected_page, initial_hash, recovery=None):
+    if recovery is not None:
+        if 'reopenUrl' in job:
+            url = restorable_page_url(job['reopenUrl'])
+            if url is None or page_identity(url) != expected_page:
+                raise TaskBlocked('unsafe-reopen-url', '恢复地址超出原页面范围，或无法确认它不含凭证。')
+            if _fingerprint(url) != initial_hash:
+                raise TaskBlocked('reopen-url-needed', '提供的地址与原始结果地址不一致。保留原查询和片段，或回原浏览器重新准备页面。')
+            return url
+        if recovery['mode'] == 'exact-url':
+            return recovery['url']
+        raise TaskBlocked('reopen-url-needed', '学习包没有可安全重开的原始结果地址。请在原浏览器恢复结果状态后重新选页交接。')
     url = job.get('reopenUrl', expected_page['url'])
     if _known_web_page(url) != expected_page:
         raise TaskBlocked('unsafe-reopen-url', '恢复地址超出原页面范围，或包含凭证相关参数。')
@@ -144,7 +261,7 @@ def _research_scope(job, binding_path, original):
     return page, url_hash, binding, address
 
 
-def _ensure_page(client, job, binding_path, binding, target_id, expected_page, initial_hash, open_url=None):
+def _ensure_page(client, job, binding_path, binding, target_id, expected_page, initial_hash, open_url=None, *, recovery=None):
     try:
         with workspace_lock(binding_path.with_suffix('.lock')):
             matches, expected_hash, previously_reopened = _page_target(
@@ -153,36 +270,46 @@ def _ensure_page(client, job, binding_path, binding, target_id, expected_page, i
                 raise TaskBlocked('target-not-found', '原页签身份不唯一，无法恢复。')
             created = not matches
             if created:
-                url = open_url if open_url is not None else _reopen_address(job, expected_page, initial_hash)
+                url = open_url if open_url is not None else _reopen_address(job, expected_page, initial_hash, recovery)
                 expected_hash = _fingerprint(url)
                 target = client.create_blank_page()
-                atomic_write(binding_path, json.dumps({
-                    'binding': binding, 'targetId': target['id'], 'urlSha256': expected_hash,
-                }) + '\n')
             else:
                 target = matches[0]
                 if previously_reopened:
                     expected_hash = job.get('expectedUrlHash', expected_hash)
-            client.connect(target)
-            if created:
-                navigation = client.call('Page.navigate', {'url': url}, timeout=10)
-                if navigation.get('errorText') or navigation.get('isDownload'):
-                    raise TaskBlocked('page-navigation-failed', '已打开恢复页签，但该网址未能加载为网页。')
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    live = _eval(client, _LIVE_PAGE, timeout=2)
-                except CDPProtocolError:
-                    # During navigation Chrome can replace the execution context.
-                    live = {}
-                url = live.get('url', '')
-                if url and url != 'about:blank' and live.get('ready') in {'interactive', 'complete'}:
-                    if _fingerprint(url) != expected_hash:
-                        raise TaskBlocked('page-changed', '页签进入了登录页或其他路由，请核对恢复入口和登录状态。')
-                    return live, target['id'], created
-                if time.monotonic() >= deadline:
-                    raise TaskBlocked('page-not-ready', '页签尚未就绪，请检查该页签及站点响应。')
-                time.sleep(0.15)
+            try:
+                client.connect(target)
+                if created:
+                    navigation = client.call('Page.navigate', {'url': url}, timeout=10)
+                    if navigation.get('errorText') or navigation.get('isDownload'):
+                        raise TaskBlocked('page-navigation-failed', '该网址未能加载为网页。')
+                deadline = time.monotonic() + 10
+                ready_states = {'complete'} if created else {'interactive', 'complete'}
+                while True:
+                    try:
+                        live = _eval(client, _LIVE_PAGE, timeout=2)
+                    except CDPProtocolError:
+                        # During navigation Chrome can replace the execution context.
+                        live = {}
+                    url = live.get('url', '')
+                    if url and url != 'about:blank' and live.get('ready') in ready_states:
+                        if _fingerprint(url) != expected_hash:
+                            raise TaskBlocked('page-changed', '实际地址与预期入口不同，可能进入了首页或登录页。请核对原始结果地址。')
+                        if created:
+                            atomic_write(binding_path, json.dumps({
+                                'binding': binding, 'targetId': target['id'], 'urlSha256': expected_hash,
+                            }) + '\n')
+                        return live, target['id'], created
+                    if time.monotonic() >= deadline:
+                        raise TaskBlocked('page-not-ready', '页签尚未就绪，请检查该页签及站点响应。')
+                    time.sleep(0.15)
+            except Exception:
+                if created:
+                    try:
+                        client.call('Page.close', {}, timeout=2)
+                    except Exception:
+                        pass  # Only the tab created for this failed recovery is eligible for cleanup.
+                raise
     except HandoffError:
         raise TaskBlocked('page-recovery-busy', '另一个请求正在恢复此学习页签，稍后再检查。') from None
 
@@ -287,6 +414,21 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                        or not isinstance(item.get('capture'), dict) for item in captures)
                 or len({item['captureId'] for item in captures}) != len(captures)):
             raise TaskBlocked('invalid-captures', '页面包控件资料无效或重复。')
+        preflight_truncated = False
+        if operation == 'preflight':
+            if any(key in job for key in ('captureId', 'researchId', 'researchUrl')):
+                raise TaskBlocked('invalid-preflight-scope', '预检仅使用原学习页签和 captureIds 范围。')
+            if 'captureIds' in job:
+                requested = job['captureIds']
+                by_id = {item['captureId']: item for item in captures}
+                if (not isinstance(requested, list) or not 1 <= len(requested) <= _PREFLIGHT_LIMIT
+                        or any(not isinstance(key, str) or key not in by_id for key in requested)
+                        or len(set(requested)) != len(requested)):
+                    raise TaskBlocked('invalid-preflight-scope', '预检只接受本包内 1 至 12 个互异的控件编号。')
+                captures = [by_id[key] for key in requested]
+            else:
+                preflight_truncated = len(captures) > _PREFLIGHT_LIMIT
+                captures = captures[:_PREFLIGHT_LIMIT]
         sample_discovery = operation == 'discover-controls' and any(key in job for key in ('captureId', 'regionSelector', 'peerSelector'))
         sample_capture = None
         region_selector = None
@@ -334,6 +476,7 @@ def run_task(input_path, output_path, client_factory=CDPClient):
         if any(not isinstance(digest, str) or not _HASH.fullmatch(digest)
                for digest in (initial_hash, expected_hash)):
             raise TaskBlocked('missing-url-fingerprint', '缺少有效的当前路由指纹，不能猜测页面。')
+        recovery = _validate_recovery(connection, expected_page, initial_hash)
         binding = {'endpoint': endpoint, 'sourceTargetId': target_id,
                    'page': expected_page, 'initialUrlSha256': initial_hash}
         research_id = job.get('researchId')
@@ -376,6 +519,12 @@ def run_task(input_path, output_path, client_factory=CDPClient):
         if operation == 'query-json':
             query = prepare_query(job)
         selected_capture = None
+        readback = _readback_options(job)
+        observe_act = job.get('observeNetwork', False)
+        if 'observeNetwork' in job and (operation != 'act' or type(observe_act) is not bool
+                or observe_act and (not readback or job.get('purposeScope') != 'read-only'
+                                     or not expected_page['origin'].startswith(('http://', 'https://')))):
+            raise TaskBlocked('invalid-action-observation', '单次动作监听仅用于带前端回读的 HTTP(S) 只读操作。')
         if operation == 'act':
             if job.get('purposeScope') not in {'read-only', 'reversible'}:
                 raise TaskBlocked('purpose-not-authorized', '本入口不执行业务写入；请先明确只读或可逆操作范围。')
@@ -398,9 +547,10 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                 atomic_write(destination, json.dumps(duplicate, ensure_ascii=False, indent=2) + '\n')
                 return duplicate
         client = client_factory(endpoint)
-        if operation == 'ensure-page':
+        if operation in {'ensure-page', 'preflight'}:
             live, target_id, reopened = _ensure_page(client, job, binding_path, binding,
-                                                     target_id, expected_page, initial_hash, research_url)
+                                                     target_id, expected_page, initial_hash, research_url,
+                                                     recovery=recovery if research_id is None else None)
             expected_hash = _fingerprint(live['url'])
         else:
             matches, bound_hash, _ = _page_target(client, binding_path, binding, target_id, initial_hash)
@@ -408,7 +558,7 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                     and action_policy == 'infer-from-purpose' and expected_hash == initial_hash
                     and expected_page['origin'].startswith(('http://', 'https://'))):
                 live, recovered_id, reopened = _ensure_page(client, job, binding_path, binding,
-                                                            target_id, expected_page, initial_hash)
+                                                            target_id, expected_page, initial_hash, recovery=recovery)
                 expected_hash = _fingerprint(live['url'])
                 result.update(targetId=recovered_id, reopened=reopened)
             elif len(matches) != 1:
@@ -429,6 +579,8 @@ def run_task(input_path, output_path, client_factory=CDPClient):
             raise TaskBlocked('page-changed', '当前地址或页面路由已经变化；未操作控件，请重新核对页面。')
         if operation == 'ensure-page':
             observed = {'status': 'completed', 'targetId': target_id, 'reopened': reopened}
+            if recovery is not None and research_id is None:
+                observed['initialState'] = 'inspect-required'
         elif operation == 'observe-network':
             def mark_ready():
                 if ready_path is not None:
@@ -480,13 +632,38 @@ def run_task(input_path, output_path, client_factory=CDPClient):
                     parameters['captureId'] = job['captureId']
             if action_policy is not None:
                 parameters['actionPolicy'] = action_policy
+            if intent.get('learningPlan') == 'frontend-then-backend-v2':
+                parameters['workflowVersion'] = intent['learningPlan']
+            if operation == 'preflight':
+                parameters['truncated'] = preflight_truncated
+            if readback:
+                parameters['expectedText'] = readback[0]
             script = SCRIPT.read_text(encoding='utf-8')
             expression = '(' + script + ')(' + json.dumps(parameters, ensure_ascii=True) + ')'
-            # Once an action call is submitted, an exception is an uncertain result.
-            if execution:
-                _save_execution(execution, 'executing', True)
-            result['actionAttempted'] = operation == 'act'
-            observed = _eval(client, expression)
+            if operation == 'preflight':
+                observed = _preflight_probe(client, expression, reopened)
+                observed.update(targetId=target_id, reopened=reopened)
+                if 'captureIds' in job:
+                    _include_preflight_goal(observed, captures, bundle.get('pageNote'))
+            elif operation == 'act':
+                def dispatch():
+                    # Once submitted, a transport interruption is uncertain.
+                    _save_execution(execution, 'executing', True)
+                    result['actionAttempted'] = True
+                    return _eval(client, expression, timeout=5 if observe_act else 15)
+                if observe_act:
+                    observed, traffic = _act_with_observation(client, live_url, dispatch)
+                else:
+                    observed = dispatch()
+            else:
+                observed = _eval(client, expression)
+            if readback:
+                outcome = _check_readback(client, script, live_url, readback, observed)
+                observed['readback'] = {'outcome': outcome}
+                observed['businessSuccessVerified'] = outcome == 'verified'
+                if observe_act:
+                    observed.setdefault('evidence', {})['network'] = (traffic if outcome == 'verified'
+                                                                      else {'status': 'waiting-frontend'})
         if observed.get('status') not in {'completed', 'blocked', 'failed'}:
             raise TaskBlocked('invalid-page-result', '页面操作没有返回可确认的结果。')
         after = observed.pop('_pageLocation', None)
@@ -504,7 +681,7 @@ def run_task(input_path, output_path, client_factory=CDPClient):
         result['schemaVersion'] = 1
         result['page'] = {**actual_page, 'title': _clean(live.get('title', '')), 'urlSha256': actual_hash}
         if operation == 'act':
-            result['businessSuccessVerified'] = False
+            result.setdefault('businessSuccessVerified', False)
     except TaskBlocked as error:
         result.update(status='unknown' if result['actionAttempted'] else 'blocked', error={'code': error.code, 'message': error.message})
     except NetworkJobError as error:

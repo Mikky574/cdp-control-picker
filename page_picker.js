@@ -401,7 +401,7 @@
     ui.error.hidden = true;
     ui.error.textContent = '';
     const unique = candidates.find(candidate => candidate.matchCount === 1);
-    ui.hint.textContent = unique ? '已找到当前页面内的唯一定位；仍会保存为待验证草稿。此处不会执行控件动作。' : '当前定位仍可能匹配多个位置；可保存草稿，使用前需补充范围并重新验证。';
+    ui.hint.textContent = unique ? '当前位置已有唯一线索，学习时会在实际页面重新核对。' : '当前位置可能匹配多项。照常填写用途，ZCode 会在实际页面根据用途和所在区域查找。';
     // Use the top layer so the site's modal or focus trap can't reclaim this field.
     if (!ui.panel.open) ui.panel.showModal();
     paint(element);

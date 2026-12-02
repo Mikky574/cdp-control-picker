@@ -447,6 +447,8 @@ class AppDiagnosticsTests(unittest.TestCase):
         picker.send_feedback.select(picker._page_revision())
         picker._queue_fit = lambda *args: None
         picker._background = lambda action: action()
+        picker._discovered_handoff_url = lambda endpoint, target_id: next(
+            page['url'] for page in picker.pages if page['id'] == target_id)
         for name in ('connect_button', 'disconnect_button', 'send_button', 'export_button',
                      'launch_button', 'refresh_button', 'endpoint_entry'):
             setattr(picker, name, Widget())
@@ -519,7 +521,7 @@ class AppDiagnosticsTests(unittest.TestCase):
             self.assertTrue(report['learningSkillExists'])
             self.assertTrue(report['runtimeSkillExists'])
             self.assertTrue(report['compactLearningInput'])
-            self.assertEqual(report['learningPlan'], 'frontend-then-backend-v1')
+            self.assertEqual(report['learningPlan'], 'light-explore-v1')
 
     def test_cli_arguments_are_forwarded_before_the_gui_parser(self):
         calls=[]
@@ -768,6 +770,7 @@ class AppDiagnosticsTests(unittest.TestCase):
         picker._feedback_workspace = str(workspace.root)
         picker._workspace = lambda: workspace
         picker._background = lambda action: action()
+        picker._discovered_handoff_url = lambda *_: picker.pages[0]['url']
         calls = []
 
         class FakeHandoff:
@@ -900,13 +903,24 @@ class AppDiagnosticsTests(unittest.TestCase):
         picker,workspace=self.model_picker()
         self.assertTrue(picker._persist_settings())
         before=picker._settings_store.path.read_bytes()
-        for value in ('','relative-browser-profile'):
-            picker.chrome_profile_path.set(value)
-            with patch.object(app,'launch_or_reuse') as launch:
-                picker.launch_browser()
-            launch.assert_not_called()
-            self.assertFalse(picker._persist_settings())
-            self.assertEqual(picker._settings_store.path.read_bytes(),before)
+        picker.chrome_profile_path.set('relative-browser-profile')
+        with patch.object(app,'launch_or_reuse') as launch:
+            picker.launch_browser()
+        launch.assert_not_called()
+        self.assertFalse(picker._persist_settings())
+        self.assertEqual(picker._settings_store.path.read_bytes(),before)
+
+    def test_automatic_browser_profile_is_saved_blank_and_recomputed_when_launched(self):
+        picker,workspace=self.model_picker()
+        picker.chrome_profile_path.set('')
+        self.assertTrue(picker._persist_settings())
+        self.assertEqual(picker._settings_store.load()['chromeProfileDir'],'')
+        moved=workspace.root/'moved-install'/'CDP-Chrome-Profile'
+        with patch('picker_settings.recommended_chrome_profile',return_value=moved), \
+                patch.object(app,'launch_or_reuse',return_value={'status':'reused'}) as launch:
+            picker.launch_browser()
+        launch.assert_called_once_with(picker.endpoint.get(),moved,None,target_id='fixture-page')
+        self.assertEqual(picker.chrome_profile_path.get(),'')
 
     def test_refresh_adopts_only_external_browser_fields_and_clears_old_selection(self):
         picker,workspace=self.model_picker()
@@ -1154,7 +1168,7 @@ class AppDiagnosticsTests(unittest.TestCase):
         with patch.object(app.json, 'dumps', wraps=json.dumps) as serialize:
             current = picker._page_revision()
         identity = serialize.call_args.args[0]
-        self.assertEqual(identity['taskIntent']['learningPlan'], 'frontend-then-backend-v1')
+        self.assertEqual(identity['taskIntent']['learningPlan'], 'light-explore-v1')
         identity['taskIntent'].pop('learningPlan')
         old = hashlib.sha256(json.dumps(identity, sort_keys=True,
                                        ensure_ascii=False).encode('utf-8')).hexdigest()
@@ -1196,13 +1210,77 @@ class AppDiagnosticsTests(unittest.TestCase):
                 ZCodeHandoff=lambda *_args, **_kwargs: self.fail('Copy must not construct model backend'))}):
             picker.export_page_task()
         picker._drain()
-        self.assertIn('学习并实际验证', picker.root.clipboard)
+        self.assertIn('用原生 CDP 查看选中的实时页签', picker.root.clipboard)
+        self.assertNotIn('preflight', picker.root.clipboard)
+        self.assertNotIn('项目运行器', picker.root.clipboard)
         bundles = list((workspace.root / 'page-bundles').glob('*/page-bundle.json'))
         self.assertEqual(len(bundles), 1)
         payload = json.loads(bundles[0].read_text(encoding='utf-8'))
         self.assertEqual(payload['taskIntent']['mode'], 'learn-and-verify')
         self.assertEqual(payload['connection']['endpoint'], picker.endpoint.get())
         self.assertEqual(payload['connection']['targetId'], picker.pages[0]['id'])
+
+    def test_disconnected_copy_and_send_export_the_selected_tabs_latest_complete_url(self):
+        latest = ('https://example.test/orders?q=%E5%AD%A6&sort=date&view=grid&language=zh-CN'
+                  '&year_from=2024&page_size=20&tab=results&filter=space+%2B&filter=%E6%A0%87#results')
+        for send in (False, True):
+            with self.subTest(send=send):
+                picker, workspace = self.prepared_sender()
+                del picker._discovered_handoff_url
+                previous_revision = picker._page_revision()
+                target_id = picker.pages[0]['id']
+                browser = unittest.mock.Mock()
+                browser.list_pages.return_value = [
+                    {'id': 'other-tab', 'url': picker.pages[0]['url'] + '?q=other'},
+                    {'id': target_id, 'url': latest},
+                ]
+                inspector = unittest.mock.Mock(return_value={
+                    'duplicate': True, 'previous': {'status': 'registered', 'indexRegistered': True,
+                    'sessionId': 'sess_fixture', 'mode': 'yolo'}})
+                backend = SimpleNamespace(inspect_handoff=inspector)
+                with patch.object(app, 'CDPClient', return_value=browser) as client, \
+                     patch.dict(sys.modules, {'zcode_handoff': backend}):
+                    # The adapter is only imported on send and must never run for this duplicate.
+                    backend.ZCodeHandoff = unittest.mock.Mock(side_effect=AssertionError('Unexpected model submission'))
+                    picker._begin_page_task(send=send)
+                    picker._drain()
+                client.assert_called_once_with(picker.endpoint.get())
+                self.assertEqual(browser.mock_calls, [unittest.mock.call.list_pages()])
+                bundle, = (workspace.root / 'page-bundles').glob('*/learning-input.json')
+                entry = json.loads(bundle.read_text(encoding='utf-8'))
+                self.assertEqual(entry['start']['url'], latest)
+                self.assertEqual(entry['cdp']['targetId'], target_id)
+                self.assertEqual(picker.pages[0]['url'], latest)
+                self.assertNotEqual(picker._page_revision(), previous_revision)
+                self.assertEqual(inspector.call_count, int(send))
+                if send:
+                    self.assertIn(picker._page_revision(), picker._send_state().receipts)
+                    self.assertNotIn(previous_revision, picker._send_state().receipts)
+                else:
+                    self.assertIn('交接说明已复制', picker.status.value)
+
+    def test_disconnected_copy_rejects_a_missing_tab_or_different_route(self):
+        for still_open in (False, True):
+            with self.subTest(still_open=still_open):
+                picker, workspace = self.prepared_sender()
+                del picker._discovered_handoff_url
+                old = picker.pages[0]
+                pages = [{'id': 'other-tab', 'url': old['url']}]
+                if still_open:
+                    pages.append({'id': old['id'], 'url': 'https://example.test/home'})
+
+                def run_copy(action):
+                    try:action()
+                    except RuntimeError as error:picker.events.put(('error', str(error)))
+
+                picker._background = run_copy
+                with patch.object(app, 'CDPClient', return_value=SimpleNamespace(list_pages=lambda: pages)):
+                    picker.export_page_task()
+                    picker._drain()
+                self.assertIn('其他页面' if still_open else '找不到原页签', picker.status.value)
+                self.assertIsNone(picker.root.clipboard)
+                self.assertFalse(picker.exporting)
+                self.assertFalse((workspace.root / 'page-bundles').exists())
 
     @staticmethod
     def binding(payload):

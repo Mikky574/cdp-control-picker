@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import queue
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -57,6 +58,9 @@ class RecordList(Widget):
         selected = (selected_id if selected_id in self.records else previous
                     if previous in self.records else next(iter(self.records), None))
         self.selected = (selected,) if selected is not None else ()
+
+    def set_empty_text(self, text):
+        self.empty_text = text
 
     def selection(self):
         return self.selected
@@ -163,6 +167,58 @@ class AppRecordTests(unittest.TestCase):
         picker._update_saved_status(foreign['captureId'])
         self.assertEqual(picker.record_list.selection(), ('cap-new',))
         self.assertNotIn('cap-new-other', picker.record_list.records)
+
+    def test_capture_ack_uses_live_url_and_keeps_it_when_disconnected(self):
+        picker=self.picker
+        picker.closed=False;picker.root.after=lambda *_:None
+        picker.events=queue.Queue();picker.connection_generation=7
+        picker.capture_status=Value();picker.endpoint_entry=Widget()
+        picker.client=SimpleNamespace(connected=True)
+        picker.current_target=dict(picker.pages[0])
+        live_url=self.other+'?from=redirect'
+        picker.events.put(('capture-mode',(7,True,live_url)))
+        picker._drain()
+        self.assertEqual(list(picker.record_list.records),['cap-other'])
+        self.assertEqual(picker.current_identity,app.identity(live_url))
+        picker.client=None
+        picker._reset_connection()
+        self.assertEqual(picker.pages[0]['url'],live_url)
+        self.assertEqual(list(picker.record_list.records),['cap-other'])
+
+    def test_main_spa_route_updates_record_filter_but_child_route_does_not(self):
+        picker=self.picker
+        picker.connection_generation=7;picker._main_frame_id='root'
+        picker.client=SimpleNamespace(connected=True)
+        picker.current_target=dict(picker.pages[0]);picker.current_identity=app.identity(self.page)
+        picker.capture_enabled=True;workers=[];picker._background=workers.append
+        event=lambda frame,url:{'method':'Page.navigatedWithinDocument','params':{'frameId':frame,'url':url}}
+        picker._handle_cdp(event('child',self.other))
+        self.assertEqual(set(picker.record_list.records),{'cap-first','cap-second'})
+        picker._handle_cdp(event('root',self.page+'?q=changed'))
+        self.assertEqual(workers,[],'Query-only change keeps the same capture route')
+        picker._handle_cdp(event('root',self.other))
+        self.assertEqual(list(picker.record_list.records),['cap-other'])
+        self.assertEqual(len(workers),1,'Moving to a new route pauses capture for reconfirmation')
+
+    def test_changed_endpoint_requires_new_page_discovery(self):
+        picker=self.picker
+        picker._pages_endpoint='http://127.0.0.1:9224'
+        picker.endpoint=Value('http://127.0.0.1:9223')
+        picker.connect_page()
+        self.assertFalse(picker.connecting)
+        self.assertIn('刷新后重新选择',picker.status.get())
+
+    def test_page_note_alone_has_no_control_and_reports_workspace_total(self):
+        picker=self.picker
+        page='https://example.test/note-only'
+        picker.pages.append({'id':'note-only','url':page})
+        picker.page_combo.index=2
+        picker._store_page_note(picker._selected_page(),'供后续核对范围。')
+        self.assertEqual(picker.record_list.records,{})
+        self.assertIn('本页 0 个控件',picker.saved_status.get())
+        self.assertIn('当前目录共 3 项',picker.saved_status.get())
+        self.assertIn('页面说明已保存',picker.saved_status.get())
+        self.assertEqual(picker.record_list.empty_text,'说明已保存 · 右键标注控件')
 
     def test_delete_requires_confirmation_refreshes_list_and_preserves_exported_snapshot(self):
         picker = self.picker
@@ -431,6 +487,42 @@ class HiddenTkRecordTests(unittest.TestCase):
         self.root.update_idletasks()
         return self.picker.editor_window
 
+    def test_project_cdp_launcher_binding_tracks_the_actual_picker_installation(self):
+        launcher_dir=Path(self.temporary.name)/'.capture-kit/cdp-browser-runtime/scripts'
+        binding=launcher_dir/'runtime.local.json'
+        self.assertTrue((launcher_dir/'run-job.ps1').is_file())
+        self.assertEqual(json.loads(binding.read_text(encoding='utf-8')),
+                         {'schemaVersion':1,'command':app.cdp_runtime_command()})
+        moved=[str(Path(self.temporary.name)/'portable'/'CDP-Control-Picker.exe')]
+        with patch.object(app,'cdp_runtime_command',return_value=moved):
+            self.picker._workspace()
+        self.assertEqual(json.loads(binding.read_text(encoding='utf-8')),
+                         {'schemaVersion':1,'command':moved})
+
+    def test_chosen_workspace_only_applies_after_successful_explicit_save(self):
+        picker=self.picker
+        old=self.workspace.root
+        other=old/'new-learning-workspace'
+        with patch.object(app.filedialog,'askdirectory',return_value=str(other)):
+            picker.choose_workspace()
+        self.assertEqual(picker.workspace_path.get(),str(other))
+        self.assertEqual(Path(picker.workspace_value),old)
+        self.assertEqual({row['captureId'] for row in picker._page_records},{'cap-first','cap-second'})
+        self.assertTrue(picker._persist_settings())
+        self.assertEqual(Path(picker._settings_store.load()['workspaceDir']),old)
+
+        picker.client=SimpleNamespace(connected=True)
+        self.assertFalse(picker._persist_settings(create_workspace=True,apply_workspace=True))
+        self.assertEqual(Path(picker.workspace_value),old)
+        self.assertFalse(other.exists())
+        picker.client=None
+        self.assertTrue(picker._persist_settings(create_workspace=True,apply_workspace=True))
+        self.assertEqual(Path(picker.workspace_value),other)
+        self.assertEqual(Path(picker._settings_store.load()['workspaceDir']),other)
+        self.assertEqual(picker._page_records,[])
+        self.assertEqual(len(self.workspace.list_page_captures(self.page)),2)
+        self.assertIn('原目录',picker.status.get())
+
     def test_compact_record_menus_note_editor_validation_save_and_cancel(self):
         picker=self.picker
         self.assertEqual([picker.records_add_menu.entrycget(index,'label') for index in (0,1)],
@@ -634,7 +726,7 @@ class HiddenTkRecordTests(unittest.TestCase):
         try:
             with patch.object(app,'default_workspace',return_value=legacy_workspace):
                 revived=app.PickerApp(window,settings_path=config)
-            self.assertEqual(Path(revived.chrome_profile_path.get()),legacy_profile)
+            self.assertEqual(revived.chrome_profile_path.get(),'')
             self.assertEqual(config.read_bytes(),before)
             self.assertEqual(list(legacy_profile.iterdir()),[])
         finally:
@@ -773,6 +865,75 @@ class HiddenTkRecordTests(unittest.TestCase):
         self.assertEqual(self.root.state(), 'withdrawn')
 
 
+class NativeSettingsLayoutTests(unittest.TestCase):
+    def test_settings_map_at_final_position_and_keep_user_move(self):
+        with tempfile.TemporaryDirectory(prefix='picker-settings-position-') as temporary:
+            root=app.tk.Tk()
+            root.withdraw()
+            root.attributes('-alpha',0.0)
+            picker=None
+            try:
+                settings_path=Path(temporary)/'settings.json'
+                picker=app.PickerApp(root,workspace_path=Path(temporary),settings_path=settings_path)
+                left,top,right,_=picker._settings_work_area()
+                root.geometry(f'+{left+60}+{top+80}')
+                root.deiconify()
+                root.update()
+                main_position=(root.winfo_x(),root.winfo_y())
+                saved_settings=settings_path.read_bytes() if settings_path.exists() else None
+                original=app.tk.Toplevel
+                mapped=[]
+                def transparent(*args,**kwargs):
+                    window=original(*args,**kwargs)
+                    window.attributes('-alpha',0.0)
+                    def record_map(event):
+                        if event.widget is window:mapped.append((window.winfo_x(),window.winfo_y()))
+                    window.bind('<Map>',record_map,add='+')
+                    return window
+                with patch.object(app.tk,'Toplevel',side_effect=transparent):
+                    picker.open_settings()
+                    root.update()
+                    window=picker.settings_window
+                    self.assertTrue(window.winfo_ismapped())
+                    self.assertEqual(mapped,[(window.winfo_x(),window.winfo_y())])
+                    initial_width=window.winfo_width()
+                    if right-main_position[0]>root.winfo_width()+initial_width+picker._dip(20):
+                        self.assertGreater(window.winfo_x(),main_position[0]+root.winfo_width())
+                    moved=(left+max(0,(right-left-initial_width)//2),top+25)
+                    window.geometry(f'+{moved[0]}+{moved[1]}')
+                    root.update()
+                    self.assertEqual((window.winfo_x(),window.winfo_y()),moved)
+                    body=picker._layout_specs[str(window)][1]
+                    tabs=next(widget for widget in body.winfo_children() if isinstance(widget,app.ttk.Notebook))
+                    for index in (1,2,0,1):
+                        tabs.select(index)
+                        root.update()
+                        self.assertEqual((window.winfo_x(),window.winfo_y()),moved)
+                    picker.desktop_status.set('已连接。\n学习空间：C:/'+('workspace目录/'*26))
+                    picker._queue_fit(window)
+                    root.update()
+                    self.assertEqual(window.winfo_width(),initial_width)
+                    self.assertEqual((window.winfo_x(),window.winfo_y()),moved)
+                    self.assertEqual((root.winfo_x(),root.winfo_y()),main_position)
+                    picker.open_settings()
+                    self.assertIs(picker.settings_window,window)
+                    window.destroy()
+                    picker.open_settings()
+                    root.update()
+                    reopened=picker.settings_window
+                    self.assertEqual(mapped[-1],moved)
+                    self.assertEqual((reopened.winfo_x(),reopened.winfo_y()),moved)
+                    self.assertEqual(settings_path.read_bytes() if settings_path.exists() else None,saved_settings)
+            finally:
+                if picker is not None:
+                    picker.closed=True
+                    for specification in list(picker._layout_specs.values()):
+                        picker._forget_window_layout(specification[0])
+                for callback in root.tk.splitlist(root.tk.call('after','info')):
+                    root.tk.call('after','cancel',callback)
+                root.destroy()
+
+
 class HiddenTkPaletteDpiTests(unittest.TestCase):
     def test_main_palette_tools_and_height_at_five_dpi_scales(self):
         evidence = []
@@ -851,9 +1012,11 @@ class HiddenTkPaletteDpiTests(unittest.TestCase):
                     def hidden(*args,**kwargs):
                         window=original(*args,**kwargs);window.withdraw();return window
                     with patch.object(app.tk,'Toplevel',side_effect=hidden):picker.open_settings()
+                    settings_width=picker.settings_window.minsize()[0]
                     picker.desktop_status.set('已连接 ZCode 桌面；学习空间：'+str(Path(temporary)/('native-learning/'*6)))
                     picker._apply_fit(str(picker.settings_window));root.update_idletasks()
                     settings_body=picker._layout_specs[str(picker.settings_window)][1]
+                    self.assertEqual(picker.settings_window.minsize()[0],settings_width,'Long status must not expand settings width')
                     self.assertLessEqual(settings_body.winfo_reqheight(),safe_height,'Settings footer must fit the usable screen')
                     self.assertEqual(picker.settings_window.state(),'withdrawn')
                     picker.settings_window.destroy()

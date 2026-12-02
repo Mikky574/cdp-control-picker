@@ -43,8 +43,11 @@ class FakeCDP:
     def call(self, method, params, timeout=10):
         self.calls.append((method, params))
         if method == 'Page.navigate':
-            self.owner.new_urls[self.connected['id']] = params['url']
+            self.owner.new_urls[self.connected['id']] = self.owner.redirect_to or params['url']
             return {'frameId': 'fixture'}
+        if method == 'Page.close':
+            self.owner.pages = [page for page in self.owner.pages if page['id'] != self.connected['id']]
+            return {}
         if 'document.readyState' in params.get('expression', '') and 'expectedLiveUrl' not in params['expression']:
             url = self.owner.new_urls.get(self.connected['id'], self.owner.live_url)
             return {'result': {'value': {'url': url, 'title': 'Fixture orders', 'ready': 'complete'}}}
@@ -71,6 +74,7 @@ class TaskTests(unittest.TestCase):
                       {'id': 'selected-target', 'type': 'page', 'url': PAGE}]
         self.clients = []
         self.new_urls = {}
+        self.redirect_to = None
         self.failure = False
         self.bundle = {'schemaVersion': 1, 'kind': 'annotated-controls-page-bundle',
                        'taskIntent': {'mode': 'learn-and-verify', 'contractVersion': 1},
@@ -272,6 +276,67 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(len(self.pages), 1)
         self.job['reopenUrl'] = self.bundle['page']['url']
         self.assertTrue(self.execute()['reopened'])
+
+    def result_recovery(self, address):
+        digest = self.digest(address)
+        self.bundle['connection'].update(initialUrlSha256=digest, recovery={
+            'mode': 'exact-url', 'url': address, 'urlSha256': digest})
+        self.pages = [page for page in self.pages if page['id'] != 'selected-target']
+        self.job['operation'] = 'ensure-page'
+        return digest
+
+    def test_ensure_reopens_full_question_and_fragment_but_still_requires_control_inspection(self):
+        url = ('https://example.test/orders?q=REPLAY_QUESTION%20words&view=grid&sort=date&year_from=2020&'
+               'language=zh-CN&page_size=20&tab=results&q=space+and%2Bplus&filter=%E6%A0%87%E7%AD%BE'
+               '#/results?question=another')
+        digest = self.result_recovery(url)
+        result = self.execute()
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertTrue(result['reopened'])
+        self.assertEqual(result['initialState'], 'inspect-required')
+        self.assertEqual(result['page']['urlSha256'], digest)
+        self.assertNotIn('REPLAY_QUESTION', self.output.read_text(encoding='utf-8'))
+        self.assertIn(('Page.navigate', {'url': url}), self.clients[-1].calls)
+        self.assertNotIn('REPLAY_QUESTION', (self.learning / '.page-recovery.json').read_text(encoding='utf-8'))
+
+    def test_new_recovery_rejects_stripped_or_different_question_before_creating_a_tab(self):
+        self.result_recovery('https://example.test/orders?question=ORIGINAL_QUESTION#results')
+        for address in ('https://example.test/orders', 'https://example.test/orders?question=OTHER#results'):
+            with self.subTest(address=address):
+                self.job['reopenUrl'] = address
+                self.assertEqual(self.execute()['error']['code'], 'reopen-url-needed')
+        self.assertFalse(self.new_urls)
+        self.assertFalse((self.learning / '.page-recovery.json').exists())
+
+    def test_new_recovery_closes_only_failed_reopen_when_results_redirect_to_stripped_page(self):
+        self.result_recovery('https://example.test/orders?query=original#list')
+        self.redirect_to = self.bundle['page']['url']
+        result = self.execute()
+        self.assertEqual(result['error']['code'], 'page-changed')
+        self.assertEqual([page['id'] for page in self.pages], ['wrong-same-url'])
+        self.assertIn(('Page.close', {}), self.clients[-1].calls)
+        self.assertFalse((self.learning / '.page-recovery.json').exists())
+
+    def test_new_recovery_does_not_navigate_an_existing_tab_that_lost_the_question(self):
+        self.result_recovery('https://example.test/orders?query=original#list')
+        self.live_url = self.bundle['page']['url']
+        self.pages.append({'id': 'selected-target', 'type': 'page', 'url': self.live_url})
+        self.assertEqual(self.execute()['error']['code'], 'page-changed')
+        self.assertEqual([page['id'] for page in self.pages], ['wrong-same-url', 'selected-target'])
+        self.assertFalse(self.new_urls)
+        self.assertFalse((self.learning / '.page-recovery.json').exists())
+
+    def test_new_recovery_validates_metadata_before_browser_connection(self):
+        for url in ('https://example.test/orders?q=Bearer+PRIVATE_SENTINEL',
+                    'https://example.test/orders?q=%7B%22token%22%3A%22PRIVATE_SENTINEL%22%7D',
+                    'https://example.test/orders?question=ordinary&access_token=PRIVATE_SENTINEL',
+                    'https://example.test/orders#access_token=PRIVATE_SENTINEL',
+                    'https://example.test/orders?unknown_field=PRIVATE_SENTINEL'):
+            with self.subTest(url=url):
+                self.result_recovery(url)
+                self.assertEqual(self.execute()['error']['code'], 'invalid-page-recovery')
+                self.assertNotIn('PRIVATE_SENTINEL', self.output.read_text(encoding='utf-8'))
+        self.assertFalse(self.clients)
 
     def test_interleaved_research_ids_isolate_routes_and_leave_capture_target_untouched(self):
         for research_id in ('history', 'details'):

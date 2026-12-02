@@ -28,6 +28,47 @@ async function fixture(html) {
   return {browser, page, run};
 }
 
+test('v2 preflight resolves a changed id by exact visible role and label, then refuses a duplicate', async () => {
+  const {browser, page, run} = await fixture(`
+    <button id="old">Another command</button>
+    <button id="new">Search</button>
+    <button id="disabled" disabled>Filter</button>`);
+  try {
+    const cards = [card('search', {tagName: 'button', domNameHint: 'Search', selectors: [{strategy: 'id', value: 'old'}]}),
+      card('filter', {tagName: 'button', domNameHint: 'Filter', selectors: [{strategy: 'id', value: 'disabled'}]})];
+    const version = {workflowVersion: 'frontend-then-backend-v2', truncated: false};
+    const first = await run(cards, 'preflight', version);
+    assert.equal(first.evidence.preflight.outcome, 'check-controls');
+    assert.deepEqual(first.evidence.preflight.counts, {ready: 1, unavailable: 1});
+    assert.deepEqual(first.controls[0].locator, {strategy: 'role', role: 'button', name: 'Search'});
+    assert.equal('candidateEvidence' in first.controls[0], false);
+    await run(cards, 'act', {...version, captureId: 'search', action: 'click'});
+    assert.deepEqual(await page.evaluate(() => window.fixtureClicks), ['new']);
+    await page.evaluate(() => document.body.append(document.querySelector('#new').cloneNode(true)));
+    const duplicate = await run(cards, 'act', {...version, captureId: 'search', action: 'click'});
+    assert.equal(duplicate.error.code, 'control-not-located');
+    assert.deepEqual(await page.evaluate(() => window.fixtureClicks), ['new']);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('an action records whether visible result text was already present', async () => {
+  const {browser, run} = await fixture(`
+    <button id="search" onclick="document.getElementById('result').hidden = false">Go</button>
+    <p id="result" hidden>Verified result</p>`);
+  try {
+    const cards = [card('search', {tagName: 'button', selectors: [{strategy: 'id', value: 'search'}]})];
+    const parameters = {captureId: 'search', action: 'click', expectedText: 'Verified result'};
+    const first = await run(cards, 'act', parameters);
+    assert.deepEqual(first.evidence._readbackBaseline, {matched: false, truncated: false});
+    const second = await run(cards, 'act', parameters);
+    assert.deepEqual(second.evidence._readbackBaseline, {matched: true, truncated: false});
+  } finally {
+    await browser.close();
+  }
+});
+
 test('scoped role and old region ranges select exact filter/page labels and stop when the option disappears', async () => {
   const {browser, page, run} = await fixture(`
     <nav id="years"><a id="year-2025" href="/search?year=2025">2025以来</a>

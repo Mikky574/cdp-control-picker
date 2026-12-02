@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
@@ -43,8 +42,8 @@ def _valid_id(value):
             and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
 
 
-def _config(saved, legacy_profile):
-    profile = PickerSettings.choose_chrome_profile(saved.get('chromeProfileDir'), legacy_profile)
+def _config(saved):
+    profile = PickerSettings.choose_chrome_profile(saved.get('chromeProfileDir'))
     return {'chromeExe': saved.get('chromeExe', ''),
             'chromeProfileDir': saved.get('chromeProfileDir', ''),
             'effectiveChromeProfileDir': str(profile),
@@ -72,7 +71,7 @@ def _browser_status(value):
     return result
 
 
-def dispatch(request, settings, *, legacy_profile=None):
+def dispatch(request, settings):
     """Return one JSON response; never launches a model or performs page actions.
 
     settings is a PickerSettings instance (or an equivalent test store).
@@ -111,9 +110,7 @@ def dispatch(request, settings, *, legacy_profile=None):
             if params:
                 raise _RequestError('invalid-params', '此方法不接受额外参数。')
             saved = settings.load()
-        legacy = (Path(__file__).resolve().parent / '.local' / 'CDP-Chrome-Profile'
-                  if legacy_profile is None else Path(legacy_profile))
-        config = _config(saved, legacy)
+        config = _config(saved)
         if method in {'config.get', 'config.set'}:
             result = config
         elif method == 'browser.start':
@@ -240,7 +237,7 @@ def main(argv=None):
     config.add_parser('show')
     set_config = config.add_parser('set')
     set_config.add_argument('--chrome', dest='chromeExe')
-    set_config.add_argument('--profile', dest='chromeProfileDir')
+    set_config.add_argument('--profile', dest='chromeProfileDir', help='专用资料目录的绝对路径；传空字符串恢复自动位置')
     set_config.add_argument('--endpoint', dest='cdpEndpoint')
     browser = commands.add_parser('browser').add_subparsers(dest='browser_command', required=True)
     browser.add_parser('start')

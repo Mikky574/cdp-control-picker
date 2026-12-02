@@ -135,6 +135,15 @@ class DesktopBridgeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'not-granted')
         self.assertNotIn('PRIVATE_PROVIDER', str(caught.exception))
 
+    def test_session_read_passes_opaque_cursor_only_on_continuation(self):
+        client = self.client()
+        first = client.read_session('sess_native_fixture')
+        following = client.read_session('sess_native_fixture', cursor='msg_fixture_next')
+        self.assertEqual(first['params'], {
+            'sessionId': 'sess_native_fixture', 'view': 'messages', 'limit': 100,
+        })
+        self.assertEqual(following['params'], {**first['params'], 'cursor': 'msg_fixture_next'})
+
     def test_redirect_and_non_json_fail_without_automatic_mutation_retry(self):
         for behavior in ('redirect','invalid-json'):
             with self.subTest(behavior=behavior):

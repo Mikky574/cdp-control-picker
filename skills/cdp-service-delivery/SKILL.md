@@ -42,7 +42,7 @@ description: 将已验证的网页能力整理为独立本机HTTP后端、服务
 
 `entrypoint`、`skill`、`requirements` 都必填并列入 `files`。辅助模块和必要的小验收摘要也逐项列入。路径相对 `service.json` 所在目录，不使用绝对路径、越界引用或链接搬入外部文件。`files` 不含 `service.json`，清单由发布工具管理。Node服务使用 `runtime: "node"`，`requirements` 指向实际的 `package.json`。`baseUrl` 是成品服务地址，不能填Chrome的CDP地址。
 
-如由采集包交付，读取轻量入口中的实际 `runtime.command` 与 `runtime.serviceLibraryFlag`。在原参数数组后依次追加该标志、`publish`、`--candidate`、清单绝对路径、`--root` 和库绝对路径，源码与冻结App都走这个实际入口。
+通过采集器的轻量交接或 v2 学习包明确要求服务交付时，才从资料根目录的 `.capture-kit/cdp-browser-runtime/scripts/runtime.local.json` 读取采集器生成的可信 `command` 参数数组。在该数组后依次追加 `--service-library`、`publish`、`--candidate`、清单绝对路径、`--root` 和库绝对路径。旧入口已有 `runtime.command` 与 `runtime.serviceLibraryFlag` 时可按原约定使用。
 
 源码环境也可用已验证的Python运行本项目发布工具。`--candidate` 传候选清单的绝对路径。PowerShell示例：
 

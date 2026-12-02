@@ -22,7 +22,7 @@
 | `inventory.sourceCommit` / `cliVersion` | 本次构建/检测得到的事实 | README 最新源码不证明旧已安装 0.16.9 行为一致 |
 | `pathEnvironment` | 启动采集器时仅对子进程继承的可选路径变量 | 不是系统环境修改；不是凭据传输渠道 |
 
-当前源码的Chrome资料目录优先使用已保存的 `chromeProfileDir`，其次保留当前启动位置能找到的旧 `CDP-Chrome-Profile`（冻结EXE旁或源码 `.local/` 下），最后才用 `%LOCALAPPDATA%/CDP-Control-Picker/Chrome-User-Data`。该路径独立持久保存，不随程序或学习资料目录变化；设置中可明确选择原专用目录，不复制、移动或强制切换到 `Default`。复用既有CDP端点时仍须核对它的实际profile。
+已保存的 `chromeProfileDir` 绝对路径优先。它留空或缺失时，按实际程序位置选择默认资料目录，源码用仓库内的 `.local/CDP-Chrome-Profile`，便携版用 EXE 同级的 `CDP-Chrome-Profile`。切换学习资料目录不影响 Chrome 资料目录。迁移程序后，在设置中可明确选择原专用目录，原资料保留在原处。复用既有CDP端点时仍须核对它的实际profile。
 
 学习资料目录优先当前 `--workspace`、已保存 `workspaceDir`、已有旧 `CDP-Picker-Workspace`，最后用Documents/CDP-Picker-Learning。旧包行为以其实际设置和版本为准；当前源码变更不代表已发布新安装包。日志在资料目录 `.logs/picker.log`，交接状态及索引备份在 `.handoffs/`，不提交Git。专用profile不保证永久登录或解除Google风控；过期由本人在同一Chrome正常登录。更多核对见[Chrome与CDP](chrome-cdp.md)。
 

@@ -1,23 +1,40 @@
 ---
 name: cdp-browser-runtime
-description: 使用控件采集包的本地运行器连接原有已登录浏览器，校验精确页签，定位、操作、回读及观察网络。用于实际执行CDP任务，业务学习流程由cdp-learn-and-verify负责。
+description: 使用项目本地运行器复现旧页面包，或按明确要求完成结构化验收。
 ---
 
-# 独立的 CDP 执行能力
+# 页面包的结构化验收
 
-实际读取本技能后，从轻量入口取得 `connection`、`runtime.command` 与 `bundleRef`，将 `bundleRef` 相对轻量入口所在目录解析为绝对 `bundlePath`；旧包使用已给出的页面包路径。完整包由运行器读取。首次执行读[任务协议](references/jobs.md)的请求与结果部分，其它细节按需查；不要只引用路径、猜程序或额外安装浏览器。复用原专用Chrome、普通profile和登录，不重启共享浏览器、不导出凭据。
+本技能用于历史 `frontend-then-backend-v1`、`frontend-then-backend-v2` 任务或明确要求的结构化验收。`light-explore-v1` 交接直接引用原生 CDP 探索 Skill。
+
+项目初次准备时读取采集器为该项目生成的 `.capture-kit/cdp-browser-runtime/SKILL.md`，以后复用同目录下的 `scripts/run-job.ps1`。采集器写入脚本旁的 `scripts/runtime.local.json`，保存 `schemaVersion: 1` 和本机可信的 `command` 参数数组。脚本自行读这份绑定。收到绑定缺失或无效的提示时，请通过采集器重新导出或复制本页交接。
+
+这是项目资料目录内的可复用 Skill；随程序交付的模板位于仓库 `skills/`。当前流程直接使用项目副本。安装到 Agent 用户目录是另外的显式操作。每个任务的轻量入口只需给 `bundleRef`、可安全复用的 `start.url` 和业务信息。运行器从完整页面包读取端点、页签和原网址校验信息。
 
 ## 一次调用
 
-1. 在本包 `learning/` 中写独立请求 JSON，最少包含 `schemaVersion: 1`、`bundlePath` 和 `operation`。
-2. 按数组执行 `runtime.command`，追加 `--cdp-task <请求绝对路径> --output <结果绝对路径>`。请求、结果不能同文件。普通调用等待进程结束再读结构化结果；后台网络监听等就绪后触发页面动作，再收结果。冻结 EXE 没有 stdout 也可能已完成。
-3. 首次用 `ensure-page` 核对或恢复本包已知网址，再用 `inspect` 检查本轮必要控件。后续请求带上次结果的 `page.urlSha256` 为 `expectedUrlHash`；它不能扩大包的origin/path范围。搜索或翻页后先只读核对新状态，再执行下一步，见[页面状态变化](../cdp-learn-and-verify/references/page-state.md)。
+1. 将 `bundleRef` 相对轻量入口所在目录解析为绝对 `bundlePath`。在本包 `learning/` 写独立的请求 JSON。以下为预检示例，使用本包的实际绝对路径与控件编号。
+
+   ```json
+   { "schemaVersion": 1, "bundlePath": "C:/example/page-bundle.json", "operation": "preflight", "captureIds": ["cap-order"] }
+   ```
+2. 用实际项目 Skill 目录下的脚本传入请求与结果的两个绝对路径。普通调用等进程结束再读结构化结果。独立网络监听等就绪后执行对应的一次页面动作，再收结果。
+
+   ```powershell
+   & 'C:\Example\Project\.capture-kit\cdp-browser-runtime\scripts\run-job.ps1' `
+     -JobPath 'C:\Example\Project\page-bundles\page-example\learning\request-001.json' `
+     -OutputPath 'C:\Example\Project\page-bundles\page-example\learning\result-001.json'
+   ```
+
+3. 按本轮验收目标执行到对应证据。只验入口用 `ensure-page`；验控件时用 `preflight` 和明确的 `captureIds`。后续请求带上次结果的 `page.urlSha256` 为 `expectedUrlHash`，范围仍限原包的 origin/path。搜索或翻页后使用本轮动作回读，必要时再只读核对新状态，见[页面状态变化](../cdp-learn-and-verify/references/page-state.md)。
 
 `captureId` 关联已标注控件，`targetId` 选择真实页签，locator 才定位 DOM；本地路径与交接请求号不能互换使用。人的名称不一定是真实 AX 名称。单个控件动作只需引用 `captureId`，不重复抄 DOM、全部候选定位和说明。
 
+已通过预检的同址只读动作需要核对相关请求时，新版项目运行器支持在同一次 `act` 增加 `observeNetwork: true` 与 `readback.containsText`。前端回读成功才返回该动作的简要网络证据，详见[操作协议](references/jobs.md#操作类型)。
+
 已标注样本的说明涉及同类项时，可在原包当前页用 `discover-controls` 加 `captureId`、`regionSelector` 做[只读样本探索](references/jobs.md#从一个样本探索同类)。它返回候选，不新增采集卡、不派发点击，也不让 `act` 改用未标注的locator。
 
-正常执行入口是 `runtime.command` 后追加 `--cdp-task/--output`，不是ZCode的CDP子命令。当前源码另有 `--cli config show`、`--cli browser tabs` 等浏览器管理诊断，仅使用已保存配置，不能替代包内精确连接与控件执行；冻结GUI程序需结构化文件回执时用已支持的 `--picker-request/--output`。这些管理入口不透传任意CDP命令，按需先核对该版本 `--help`，不另装后端。
+需要当前步骤的特殊参数、失败分支或 v1 历史入口时再查[任务协议](references/jobs.md)。浏览器管理的 `--cli` 和 `--picker-request` 按已保存配置工作，当前任务的控件执行用项目 Skill 入口。
 
 ## 执行边界
 
@@ -25,6 +42,7 @@ description: 使用控件采集包的本地运行器连接原有已登录浏览�
 - 动作前要求精确页签和路由、唯一目标、可见且可用；定位歧义不能取第一项或猜坐标。当前运行器覆盖普通主 frame DOM。
 - 每个新动作使用独立 job；原 job 完成后的 `duplicate` 是旧回执。结果 `unknown` 或可能已派发时先只读核对，不能改文件名重发。`completed` 只证明一次工具调用完成，业务成功还需预期结果。
 - 普通只读学习可恢复缺失页签；动作仍需已有、通过原校验的页签。研究页签用独立 `researchId`，见[协议](references/jobs.md#研究页签)，保留原页。
+- 起始网址按包内原始指纹核对，搜索问题与业务查询值不能从脱敏 URL 推测。网址身份通过后，动态结果仍须用本轮可见证据确认。
 - 可能更改真实记录的测试转到已有沙箱、预览或虚构本地页面；用户明确要求的真实操作按该任务范围执行。报告分别标明真实页面和隔离结果。
 
 ## 按需要扩展读取
