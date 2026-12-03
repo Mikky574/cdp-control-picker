@@ -151,6 +151,8 @@ class NativeDesktopHandoffTests(unittest.TestCase):
         self.assertIn(str(compact), self.bridge.prompt)
         self.assertIn('原生 CDP', self.bridge.prompt)
         self.assertIn('旧 selector 仅供参考', self.bridge.prompt)
+        self.assertIn('先单独发一条公开的「## 执行计划」消息', self.bridge.prompt)
+        self.assertIn('发出计划后直接执行', self.bridge.prompt)
         self.assertNotIn('preflight', self.bridge.prompt)
         self.assertNotIn('项目运行器', self.bridge.prompt)
         self.assertNotIn('fixture-runtime.py', self.bridge.prompt)
@@ -169,6 +171,77 @@ class NativeDesktopHandoffTests(unittest.TestCase):
         self.assertEqual(compact_payload['cdp'], {'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'})
         self.assertEqual(set(compact_payload['learning']), {'explorationSkillRef'})
 
+    def test_original_light_mode_and_plan_and_run_have_separate_receipts(self):
+        def export():
+            return self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
+                connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+                runtime_command=[sys.executable, 'fixture-runtime.py'])
+
+        older = export()
+        full = Path(older['bundlePath'])
+        small = full.with_name('learning-input.json')
+        for entry in (full, small):
+            snapshot = json.loads(entry.read_text(encoding='utf-8'))
+            snapshot['taskIntent']['learningPlan'] = 'light-explore-v1'
+            for key in ('executionMode', 'planFormat', 'aspects', 'autoLinkStages'):
+                snapshot['taskIntent'].pop(key, None)
+            entry.write_text(json.dumps(snapshot), encoding='utf-8')
+        first = self.handoff().send(older)
+        self.assertIn('只完成本轮目标', self.bridge.prompt)
+        self.assertNotIn('自动推进', self.bridge.prompt)
+        current = export()
+        second = self.handoff().send(current)
+        self.assertEqual(self.bridge.prompt, current['shortTask'])
+        self.assertNotEqual(first['requestId'], second['requestId'])
+        self.assertEqual([call[0] for call in self.bridge.calls].count('create'), 2)
+
+    def test_v2_rejects_scope_drift_before_creating_a_session(self):
+        url = 'https://example.test/orders'
+        self.workspace.set_page_note(url, '验收范围：定位、动作、接口')
+        bundle = self.workspace.export_page_bundle(url, intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        full = Path(bundle['bundlePath'])
+        small = full.with_name('learning-input.json')
+        for path, value in ((small, ['locate']), (full, ['locate', 'api'])):
+            original = path.read_text(encoding='utf-8')
+            data = json.loads(original)
+            data['taskIntent']['aspects'] = value
+            path.write_text(json.dumps(data), encoding='utf-8')
+            with self.assertRaisesRegex(HandoffError, '验收范围'):
+                self.handoff().send(bundle)
+            self.assertFalse(any(call[0] == 'create' for call in self.bridge.calls))
+            path.write_text(original, encoding='utf-8')
+
+    def test_native_plan_requires_public_evidence_before_final_reply(self):
+        bundle = self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
+            connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
+            runtime_command=[sys.executable, 'fixture-runtime.py'])
+        plan = ('## 执行计划\n\n本轮先验证查询。\n\n| 步骤 | 动作组 | 完成条件 | 状态 |\n'
+                '| --- | --- | --- | --- |\n| 1 | 查询订单 | 返回匹配记录 | 待执行 |')
+
+        def read_session(session_id):
+            entries = [{'role': 'user', 'text': self.bridge.prompt}, {'role': 'assistant', 'text': plan}]
+            if self.bridge.outcomes == ['completed'] and sum(m == 'wait' for m, _ in self.bridge.calls) > 1:
+                entries.append({'role': 'assistant', 'text': '订单已返回。'})
+            return {'view':'messages', 'session':self.bridge.created['session'], 'messages':entries}
+
+        events = []
+        with patch.object(self.bridge, 'read_session', side_effect=read_session):
+            state = self.handoff().send(bundle, events.append)
+        self.assertEqual(state['planStatus'], 'observed')
+        self.assertEqual(state['responseSummary'], '订单已返回。')
+        self.assertTrue(any(event.get('planStatus') == 'observed' and event['phase']=='native-processing' for event in events))
+        self.assertEqual(sum(m == 'create' for m, _ in self.bridge.calls), 1)
+        self.assertEqual(read_handoff(self.root, state['requestId'])['planStatus'], 'observed')
+
+        self.bridge.outcomes = ['completed']
+        self.bridge.calls.clear()
+        with patch.object(self.bridge, 'read_session', side_effect=read_session):
+            final_only = self.handoff(discovery_path=self.root/'final-only.json').send(bundle)
+        self.assertEqual(final_only['status'], 'completed')
+        self.assertEqual(final_only['planStatus'], 'unconfirmed')
+
     def test_old_compact_plan_keeps_deterministic_prompt(self):
         old = self.workspace.export_page_bundle('https://example.test/orders', intent='learn-and-verify',
             connection={'endpoint': 'http://127.0.0.1:9222', 'targetId': 'fixture-target'},
@@ -176,6 +249,7 @@ class NativeDesktopHandoffTests(unittest.TestCase):
         bundle_path = Path(old['bundlePath'])
         payload = json.loads(bundle_path.read_text(encoding='utf-8'))
         payload['taskIntent']['learningPlan'] = 'frontend-then-backend-v2'
+        payload['taskIntent'].pop('planFormat', None)
         bundle_path.write_text(json.dumps(payload), encoding='utf-8')
         small_path = bundle_path.with_name('learning-input.json')
         small = json.loads(small_path.read_text(encoding='utf-8'))
@@ -618,6 +692,7 @@ class BackgroundHandoffTests(unittest.TestCase):
         path = Path(self.bundle['bundlePath'])
         payload = json.loads(path.read_text(encoding='utf-8'))
         payload['taskIntent']['learningPlan'] = 'frontend-then-backend-v1'
+        payload['taskIntent'].pop('planFormat', None)
         path.write_text(json.dumps(payload), encoding='utf-8')
         self.assertTrue(inspect_handoff(self.root, self.bundle)['canSubmit'])
         current = self.handoff().send(self.bundle)
@@ -631,6 +706,7 @@ class BackgroundHandoffTests(unittest.TestCase):
         path = Path(self.bundle['bundlePath'])
         payload = json.loads(path.read_text(encoding='utf-8'))
         payload['taskIntent'].update(actionPolicy='infer-from-purpose', learningPlan='frontend-then-backend-v1')
+        payload['taskIntent'].pop('planFormat', None)
         path.write_text(json.dumps(payload), encoding='utf-8')
         old = self.handoff().send(self.bundle)
         self.assertIn('context.md', self.server.calls[0]['content'])

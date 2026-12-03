@@ -1,62 +1,40 @@
-# 用 Node 读取一个已选页签
+# 单次只读起点检查
 
-优先用当前可用的原生 CDP 工具。需要命令时，可在提供 `fetch` 和 `WebSocket` 的 Node 中使用下面的只读例子。传当前 `learning-input.json` 的实际路径、一个已知业务区域及要找的真实控件名称。例子只检查该区域的可见按钮。
+有原生 CDP 工具时，读取 `/json/list` 按 `cdp.targetId` 精确匹配，再用 `Runtime.evaluate` 观察实时地址和一处业务状态。需要终端时直接运行下面的命令，用实际路径替换占位符。可在末尾加一个已知业务区域的 selector。
 
-```powershell
-@'
-import {readFileSync} from 'node:fs';
-const [file, scope, name] = process.argv.slice(2);
-const {cdp, start} = JSON.parse(readFileSync(file, 'utf8'));
-const endpoint = new URL(cdp.endpoint);
-if (endpoint.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) ||
-    endpoint.username || endpoint.password || endpoint.pathname !== '/' || endpoint.search || endpoint.hash)
-  throw Error('Expected the selected loopback CDP endpoint');
-const listed = await fetch(new URL('/json/list', endpoint), {redirect: 'error', signal: AbortSignal.timeout(3000)});
-if (!listed.ok) throw Error('Could not list local CDP targets');
-const targets = (await listed.json()).filter(t => t.type === 'page' && t.id === cdp.targetId);
-if (targets.length !== 1) throw Error('Selected page is missing or ambiguous');
-const socket = new URL(targets[0].webSocketDebuggerUrl);
-if (socket.protocol !== 'ws:' || socket.host !== endpoint.host || socket.username || socket.password ||
-    socket.pathname !== '/devtools/page/' + cdp.targetId || socket.search || socket.hash)
-  throw Error('Debugger socket does not match the selected page');
-const live = new URL(targets[0].url);
-const origin = start.mode === 'exact-url' ? new URL(start.url).origin : start.origin;
-if (!origin) throw Error('Expected page origin needs confirmation');
-if (!['http:', 'https:'].includes(live.protocol) || live.origin !== origin)
-  throw Error('Selected page is outside the expected origin');
-
-const expression = '(' + ((expectedOrigin, selector, label) => {
-  if (location.origin !== expectedOrigin) return {status: 'origin-changed'};
-  const roots = document.querySelectorAll(selector);
-  if (roots.length !== 1) return {status: 'scope-unresolved', matches: roots.length};
-  const candidates = [...roots[0].querySelectorAll('button,[role="button"]')]
-    .filter(e => (e.getAttribute('role') || 'button') === 'button' &&
-      e.getClientRects().length && getComputedStyle(e).visibility === 'visible' &&
-      (e.getAttribute('aria-label') || e.innerText || '').trim() === label);
-  return {path: location.pathname, matches: candidates.length,
-    candidates: candidates.slice(0, 5).map(e => ({id: e.id || null, role: 'button', name: label}))};
-}).toString() + ')(' + [origin, scope, name].map(value => JSON.stringify(value)).join(',') + ')';
-
-const ws = new WebSocket(socket);
-let timer;
-try {
-  const reply = await new Promise((resolve, reject) => {
-    timer = setTimeout(() => reject(Error('Read timed out')), 3000);
-    ws.addEventListener('error', () => reject(Error('CDP connection failed')), {once: true});
-    ws.addEventListener('open', () => ws.send(JSON.stringify({id: 1, method: 'Runtime.evaluate',
-      params: {expression, returnByValue: true}})), {once: true});
-    ws.addEventListener('message', ({data}) => {
-      const message = JSON.parse(data);
-      if (message.id === 1) resolve(message);
-    });
-  });
-  if (reply.error || reply.result?.exceptionDetails) throw Error('Page check could not complete');
-  console.log(JSON.stringify(reply.result.result.value));
-} finally {
-  clearTimeout(timer);
-  ws.close();
-}
-'@ | node --input-type=module - 'C:\Example\learning-input.json' '#results' '下一页'
+```text
+node "<Skill 目录>/scripts/read-selected-tab.mjs" "<本次 learning-input.json>" [区域选择器]
 ```
 
-结果为一项时仍要核对本轮的业务对象。零项或多项时保留当前卡点。连接错误应报告实际失败，浏览器和其他页签保持原样。
+[脚本](../scripts/read-selected-tab.mjs)只对所选页签做一次只读检查。输出查询是否存在、查询和片段是否匹配、页面加载状态及至多 420 字可见文本。结合页面文案区分等待输入与明确零结果。进一步定位或操作仍用原生 CDP。Node 须支持 `fetch` 和 `WebSocket`。
+
+## 一次观测只读按钮
+
+为已获准的普通按钮传入当前唯一的 CSS 定位和最终业务数据的节点。命令先确认观察已启用，调用一次 DOM 点击，随后返回前后可见文本和同次 Fetch/XHR 的简短候选。`matchesVisibleFields` 表示某个响应字段的值出现在刚读回的可见文本里，仍需结合业务对象判断。
+
+```text
+node "<Skill 目录>/scripts/observe-read-click.mjs" "<本次 learning-input.json>" "<实时按钮选择器>" "<结果区域选择器>"
+```
+
+结果区会先出现加载文案时，选最终数据的子节点。只能通过内容区分加载和成功时，按页面机制用原生 CDP 读回成功判据。导航、提交、真实指针和较长等待也走原生 CDP。动作结果未知时先看当前状态与已观察请求。[按钮观测脚本](../scripts/observe-read-click.mjs)
+
+## 在脚本里复用连接
+
+需要自己的探查或网络监听时，用 [连接模块](../scripts/selected-tab.mjs)省去 WebSocket 样板。把以下内容写入临时 `.mjs`，用 `node <临时脚本> <selected-tab.mjs 实际路径> <learning-input.json 实际路径>` 执行。回调内直接发原生 CDP 命令。监听、获准动作与读回放在同一个回调内完成。
+
+```js
+import {pathToFileURL} from 'node:url';
+const [, , helper, input] = process.argv;
+const {withSelectedTab} = await import(pathToFileURL(helper).href);
+await withSelectedTab(input, async ({call, onEvent}) => {
+  const events = [];
+  onEvent((method, params) => {
+    if (method === 'Network.responseReceived') {
+      events.push({id: params.requestId, type: params.type,
+        status: params.response.status, path: new URL(params.response.url).pathname});
+    }
+  });
+  await call('Network.enable');
+  // 接上本轮实际控件的操作和读回，只留下必要业务证据。
+});
+```

@@ -521,7 +521,7 @@ class AppDiagnosticsTests(unittest.TestCase):
             self.assertTrue(report['learningSkillExists'])
             self.assertTrue(report['runtimeSkillExists'])
             self.assertTrue(report['compactLearningInput'])
-            self.assertEqual(report['learningPlan'], 'light-explore-v1')
+            self.assertEqual(report['learningPlan'], 'light-explore-v2')
 
     def test_cli_arguments_are_forwarded_before_the_gui_parser(self):
         calls=[]
@@ -1168,8 +1168,11 @@ class AppDiagnosticsTests(unittest.TestCase):
         with patch.object(app.json, 'dumps', wraps=json.dumps) as serialize:
             current = picker._page_revision()
         identity = serialize.call_args.args[0]
-        self.assertEqual(identity['taskIntent']['learningPlan'], 'light-explore-v1')
-        identity['taskIntent'].pop('learningPlan')
+        self.assertEqual(identity['taskIntent']['learningPlan'], 'light-explore-v2')
+        self.assertTrue(identity['taskIntent']['autoLinkStages'])
+        identity['taskIntent']['learningPlan'] = 'light-explore-v1'
+        identity['taskIntent'].pop('aspects')
+        identity['taskIntent'].pop('autoLinkStages')
         old = hashlib.sha256(json.dumps(identity, sort_keys=True,
                                        ensure_ascii=False).encode('utf-8')).hexdigest()
         picker._send_state().begin(old)

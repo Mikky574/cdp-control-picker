@@ -44,11 +44,43 @@ class WorkspaceLearningTests(unittest.TestCase):
         options.update(changes)
         return self.workspace.export_page_bundle(self.url, **options)
 
+    def test_one_batch_exports_a_shared_scope_and_keeps_the_pagination_intent(self):
+        for index, purpose in enumerate(('字段标题', '结果列表', '参数标签', '不要验证接口', '可以跳转到第二页'), 3):
+            self.workspace.save_capture({'page': {'url': self.url},
+                'control': {'tagName': 'a', 'selectors': [{'strategy': 'css', 'value': f'#c{index}'}]},
+                'annotation': {'description': purpose}})
+
+        def task():
+            full = Path(self.export()['bundlePath'])
+            return json.loads(full.with_name('learning-input.json').read_text(encoding='utf-8'))
+
+        inferred = task()
+        self.assertEqual(len(inferred['controls']), 7)
+        self.assertIn('可以跳转到第二页', [control.get('intent') for control in inferred['controls']])
+        self.assertEqual(inferred['taskIntent']['aspects'], ['locate', 'action'])
+        self.workspace.set_page_note(self.url, '馆藏查询\n验收范围：定位、动作、接口')
+        self.assertEqual(task()['taskIntent']['aspects'], ['locate', 'action', 'api'])
+        self.workspace.set_page_note(self.url, '验收范围：定位')
+        self.assertEqual(task()['taskIntent']['aspects'], ['locate'])
+        with self.assertRaisesRegex(WorkspaceError, '验收范围'):
+            self.workspace.set_page_note(self.url, '验收范围：其他')
+        self.assertEqual(task()['taskIntent']['aspects'], ['locate'])
+
+    def test_scope_inference_distinguishes_action_explicit_api_and_incidental_words(self):
+        cases = {'参数标签，请求编号。不要点击。无需验证接口。': ['locate'],
+                 '可以跳转到第二页': ['locate', 'action'],
+                 '从接口获取论文简介': ['locate', 'action', 'api'],
+                 '验证搜索请求接口并取得所需结果': ['locate', 'action', 'api']}
+        for description, aspects in cases.items():
+            with self.subTest(description=description):
+                self.assertEqual(learning_task_intent(annotations=({'description': description},))['aspects'], aspects)
+
     def test_learning_uses_actual_endpoint_target_and_hashes_full_url_without_query_leak(self):
         bundle = self.export()
         payload = json.loads(Path(bundle['bundlePath']).read_text(encoding='utf-8'))
-        self.assertEqual(payload['taskIntent'], learning_task_intent())
-        self.assertEqual(payload['taskIntent']['learningPlan'], 'light-explore-v1')
+        self.assertEqual(payload['taskIntent'], learning_task_intent(
+            annotations=(record['annotation'] for record in self.records)))
+        self.assertEqual(payload['taskIntent']['learningPlan'], 'light-explore-v2')
         self.assertEqual(payload['connection'], {
             'endpoint': 'http://localhost:19333', 'targetId': 'current-selected-target',
             'page': page_identity(self.url), 'initialUrlSha256': hashlib.sha256(self.url.encode('utf-8')).hexdigest(),
@@ -222,7 +254,9 @@ class WorkspaceLearningTests(unittest.TestCase):
         for record in self.records:
             self.assertNotIn(record['annotation']['description'], context)
         small = json.loads((directory / payload['learning']['inputRef']).read_text(encoding='utf-8'))
-        self.assertEqual(small['taskIntent'], {key: payload['taskIntent'][key] for key in ('mode', 'learningPlan')})
+        self.assertEqual(small['taskIntent'], {'mode': 'learn-and-verify', 'learningPlan': 'light-explore-v2',
+                                               'executionMode': 'plan-and-run', 'aspects': ['locate', 'action'],
+                                               'autoLinkStages': True})
         self.assertEqual(small['schemaVersion'], 2)
         self.assertEqual(small['learning'], {'explorationSkillRef': payload['learning']['explorationSkillRef']})
         self.assertEqual((directory / small['learning']['explorationSkillRef']).resolve(), self.exploration_skill.resolve())
@@ -232,6 +266,9 @@ class WorkspaceLearningTests(unittest.TestCase):
         self.assertNotIn('简短确认收到后等待', context)
         self.assertNotIn('本次不连接网站', context)
         self.assertIn('原生 CDP', bundle['shortTask'])
+        self.assertIn('读取 learning.explorationSkillRef 指向的 Skill', bundle['shortTask'])
+        self.assertIn('先单独发一条公开的「## 执行计划」消息', bundle['shortTask'])
+        self.assertIn('发出计划后直接执行', bundle['shortTask'])
         self.assertIn('旧 selector 仅供参考', bundle['shortTask'])
         self.assertNotIn('preflight', bundle['shortTask'])
         self.assertNotIn('项目运行器', bundle['shortTask'])
@@ -264,7 +301,9 @@ class WorkspaceLearningTests(unittest.TestCase):
         directory = Path(bundle['directory'])
         lightweight = json.loads((directory / 'learning-input.json').read_text(encoding='utf-8'))
         payload = json.loads(Path(bundle['bundlePath']).read_text(encoding='utf-8'))
-        self.assertEqual(lightweight['taskIntent'], {key: payload['taskIntent'][key] for key in ('mode', 'learningPlan')})
+        self.assertEqual(lightweight['taskIntent'], {key: payload['taskIntent'][key]
+                                                    for key in ('mode', 'learningPlan', 'executionMode', 'aspects',
+                                                                'autoLinkStages')})
         self.assertNotIn('serviceDeliverySkillRef', lightweight['learning'])
         self.assertNotIn('runtime', lightweight)
         self.assertEqual((directory / payload['learning']['serviceDeliverySkillRef']).resolve(), delivery.resolve())
@@ -283,13 +322,13 @@ class WorkspaceLearningTests(unittest.TestCase):
         self.assertFalse(payload['sequence']['executionValidated'])
         small = json.loads(Path(bundle['bundlePath']).with_name('learning-input.json').read_text(encoding='utf-8'))
         self.assertEqual(small['sequence'], {'ordered': True})
-        self.assertEqual([entry['captureId'] for entry in small['controls']], ['cap-search', 'cap-input'])
+        self.assertEqual([entry['selector'] for entry in small['controls']], ['#cap-search', '#cap-input'])
         for path, data in before.items():
             self.assertEqual(path.read_bytes(), data)
         self.assertEqual(payload['captures'][0]['source']['sha256'],
                          hashlib.sha256(before[Path(self.records[1]['capturePath'])]).hexdigest())
 
-    def test_multiple_controls_have_an_index_and_single_control_keeps_one_locator(self):
+    def test_planned_controls_keep_one_selector_each_without_internal_ids(self):
         self.workspace.save_capture({
             'captureId': 'cap-heavy', 'page': {'url': self.url},
             'control': {'tagName': 'button', 'text': 'BULK_TEXT ' * 100,
@@ -307,14 +346,13 @@ class WorkspaceLearningTests(unittest.TestCase):
         small_path = directory / payload['learning']['inputRef']
         small_text = small_path.read_text(encoding='utf-8')
         small = json.loads(small_text)
-        control = next(item for item in small['controls'] if item['captureId'] == 'cap-heavy')
-        self.assertEqual(set(control), {'captureId', 'name', 'intent', 'detailsRef'})
-        self.assertLessEqual(len(control['name']), 64)
+        control = next(item for item in small['controls'] if item['selector'] == '#specific')
+        self.assertEqual(set(control), {'selector', 'intent', 'detailsRef'})
         self.assertLessEqual(len(control['intent']), 120)
         self.assertTrue(control['intent'].endswith('…'))
         self.assertNotIn('connection', small)
         for omitted in ('BULK_TEXT', 'BULK_ANCESTOR', 'BULK_CLASS', 'bounds', 'allowedActions', 'source',
-                        'locationStatus', '#specific', '结果区已加载', '显示结果'):
+                        'locationStatus', 'cap-heavy', 'captureId', '结果区已加载', '显示结果'):
             self.assertNotIn(omitted, small_text)
         self.assertLess(len(small_path.read_bytes()), len(Path(bundle['bundlePath']).read_bytes()))
         self.assertNotIn('sequence', small)
@@ -323,8 +361,7 @@ class WorkspaceLearningTests(unittest.TestCase):
         self.assertIn('结果区已加载', Path(bundle['bundlePath']).read_text(encoding='utf-8'))
         single = self.export(capture_ids=['cap-heavy'])
         single_input = json.loads((Path(single['directory']) / 'learning-input.json').read_text(encoding='utf-8'))
-        self.assertEqual(single_input['controls'], [{**control, 'detailsRef': 'annotations/control-001.json',
-                                                    'locator': {'strategy': 'css', 'value': '#specific'}}])
+        self.assertEqual(single_input['controls'], [{**control, 'detailsRef': 'annotations/control-001.json'}])
 
     def test_selected_control_details_preserve_conditions_and_hidden_long_intent(self):
         description = '查询当前资料。' * 25 + '请交付独立服务并启动。'
@@ -336,7 +373,7 @@ class WorkspaceLearningTests(unittest.TestCase):
         bundle = self.export()
         directory = Path(bundle['directory'])
         compact = json.loads((directory / 'learning-input.json').read_text(encoding='utf-8'))
-        control = next(item for item in compact['controls'] if item['captureId'] == 'cap-search')
+        control = next(item for item in compact['controls'] if item['selector'] == '#cap-search')
         self.assertNotIn('请交付独立服务并启动。', control['intent'])
         self.assertEqual(control['detailsRef'], 'annotations/control-002.json')
         details_path = directory / control['detailsRef']
@@ -353,9 +390,18 @@ class WorkspaceLearningTests(unittest.TestCase):
         directory = Path(bundle['directory'])
         compact = json.loads((directory / 'learning-input.json').read_text(encoding='utf-8'))
         for control in compact['controls']:
-            self.assertEqual(set(control), {'captureId', 'name', 'intent'})
+            self.assertEqual(set(control), {'selector', 'intent'})
         self.assertNotIn('pageNoteRef', compact)
         self.assertFalse((directory / 'annotations').exists())
+
+    def test_selector_alone_is_enough_when_intent_repeats_the_live_label(self):
+        self.workspace.save_capture({'page': {'url': self.url},
+            'control': {'tagName': 'button', 'domNameHint': '下载文件',
+                        'selectors': [{'strategy': 'css', 'value': '#download', 'matchCount': 1}]},
+            'annotation': {'name': '下载文件', 'description': '下载文件'}}, capture_id='cap-download')
+        export = self.export(capture_ids=['cap-download'])
+        compact = json.loads((Path(export['directory']) / 'learning-input.json').read_text(encoding='utf-8'))
+        self.assertEqual(compact['controls'], [{'selector': '#download'}])
 
     def test_first_input_only_contains_a_preview_of_long_page_note(self):
         note = '当前目录目标。' * 40 + '本轮请把当前能力交付成独立服务并启动。'
@@ -387,10 +433,10 @@ class WorkspaceLearningTests(unittest.TestCase):
         compact = json.loads(model_text)
         self.assertEqual(compact['cdp']['targetId'], 'current-selected-target')
         self.assertEqual(compact['controls'], [
-            {'captureId': capture_id, 'name': f'结果动作 {index}', 'intent': f'读取第 {index} 组资料'}
-            for index, capture_id in enumerate(ids)])
+            {'name': f'结果动作 {index}', 'intent': f'读取第 {index} 组资料'}
+            for index in range(len(ids))])
         self.assertEqual(set(compact['learning']), {'explorationSkillRef'})
-        for omitted in ('candidate-', 'locator', 'runtime', 'preflight', 'bundleRef'):
+        for omitted in ('candidate-', 'captureId', 'locator', 'runtime', 'preflight', 'bundleRef'):
             self.assertNotIn(omitted, model_text)
         self.assertIn('.candidate-10', raw.read_text(encoding='utf-8'))
 
@@ -412,9 +458,8 @@ class WorkspaceLearningTests(unittest.TestCase):
         snapshot = next(item['capture'] for item in payload['captures'] if item['captureId'] == record['captureId'])
         self.assertEqual(snapshot['control']['locatorCandidates'], [scoped])
         small = json.loads((Path(bundle['directory']) / payload['learning']['inputRef']).read_text(encoding='utf-8'))
-        lightweight = next(item for item in small['controls'] if item['captureId'] == record['captureId'])
-        self.assertEqual(lightweight['locator'], {key: value for key, value in scoped.items() if key != 'matchCount'})
-        self.assertNotIn(lightweight['locator'], snapshot['control']['selectors'])
+        self.assertEqual(small['controls'], [{'selector': '#pagination a[aria-label="第2页"]',
+                                              'intent': '读取当前筛选条件的第二页'}])
         self.assertEqual(raw_path.read_bytes(), before)
 
     def test_known_nonunique_locators_are_not_suggested_to_the_model(self):
@@ -432,7 +477,7 @@ class WorkspaceLearningTests(unittest.TestCase):
         root = Path(bundle['directory'])
         small = json.loads((root / 'learning-input.json').read_text(encoding='utf-8'))
         full = json.loads((root / 'page-bundle.json').read_text(encoding='utf-8'))
-        self.assertNotIn('locator', small['controls'][0])
+        self.assertNotIn('selector', small['controls'][0])
         self.assertEqual(small['controls'][0]['intent'], '按用途在当前页面核对结果按钮')
         self.assertEqual(len(next(item['capture']['control']['selectors'] for item in full['captures']
                                   if item['captureId'] == 'cap-ambiguous')), 5)
@@ -454,8 +499,7 @@ class WorkspaceLearningTests(unittest.TestCase):
                 snapshot = next(item['capture'] for item in payload['captures'] if item['captureId'] == capture_id)
                 self.assertEqual(snapshot['control']['locatorCandidates'], [safe])
                 small = json.loads((Path(bundle['directory']) / payload['learning']['inputRef']).read_text(encoding='utf-8'))
-                lightweight = next(item for item in small['controls'] if item['captureId'] == capture_id)
-                self.assertEqual(lightweight['locator'], safe)
+                self.assertEqual(small['controls'], [{'name': '分页', 'intent': '限定分页区域中的链接'}])
 
     def test_private_scope_drops_entire_exported_locator_instead_of_only_its_constraint(self):
         for index, scope in enumerate(('[data-token="PRIVATE_SCOPE_SENTINEL"]',
@@ -474,8 +518,7 @@ class WorkspaceLearningTests(unittest.TestCase):
                 self.assertEqual(snapshot['control']['selectors'], [])
                 small_path = Path(bundle['directory']) / payload['learning']['inputRef']
                 small = json.loads(small_path.read_text(encoding='utf-8'))
-                lightweight = next(item for item in small['controls'] if item['captureId'] == capture_id)
-                self.assertNotIn('locator', lightweight)
+                self.assertNotIn('selector', small['controls'][0])
                 for path in (full_path, small_path):
                     self.assertNotIn('PRIVATE_SCOPE_SENTINEL', path.read_text(encoding='utf-8'))
 

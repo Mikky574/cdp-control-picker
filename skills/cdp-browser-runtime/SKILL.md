@@ -5,7 +5,7 @@ description: 使用项目本地运行器复现旧页面包，或按明确要求�
 
 # 页面包的结构化验收
 
-本技能用于历史 `frontend-then-backend-v1`、`frontend-then-backend-v2` 任务或明确要求的结构化验收。`light-explore-v1` 交接直接引用原生 CDP 探索 Skill。
+本技能用于历史 `frontend-then-backend-v1`、`frontend-then-backend-v2` 任务或明确要求的结构化验收。`light-explore-v1` 和 `light-explore-v2` 交接直接引用原生 CDP 探索 Skill。
 
 项目初次准备时读取采集器为该项目生成的 `.capture-kit/cdp-browser-runtime/SKILL.md`，以后复用同目录下的 `scripts/run-job.ps1`。采集器写入脚本旁的 `scripts/runtime.local.json`，保存 `schemaVersion: 1` 和本机可信的 `command` 参数数组。脚本自行读这份绑定。收到绑定缺失或无效的提示时，请通过采集器重新导出或复制本页交接。
 

@@ -358,11 +358,15 @@ class PickerApp:
         if not records:return None
         target=self._current_handoff_target()
         if not target or not isinstance(target.get('url'),str):return None
-        try:page=self._selected_page()
+        try:
+            page=self._selected_page()
+            page_note=page_note_for_bundle(getattr(self,'_page_note',''))
+            task_intent=learning_task_intent(page_note=page_note,
+                annotations=(record['annotation'] for record in self._handoff_snapshot(records)))
         except ValueError:return None
         identity={'workspace':getattr(self,'workspace_value',''),'page':page,
                   'transport':'desktop-native-bridge','desktopDiscoveryPath':self._bridge_discovery(),
-                  'taskIntent':learning_task_intent(),
+                  'taskIntent':task_intent,
                   'endpoint':self.endpoint.get() if hasattr(self,'endpoint') else None,
                   'targetId':self._current_handoff_target_id(),
                   'initialUrlSha256':hashlib.sha256(target['url'].encode('utf-8')).hexdigest(),
@@ -370,7 +374,6 @@ class PickerApp:
                   'ordered':bool(self.sequence_ordered.get()),
                   'captures':[{'captureId':record['captureId'],'control':record.get('control'),
                                'annotation':record.get('annotation')} for record in records]}
-        page_note=page_note_for_bundle(getattr(self,'_page_note',''))
         if page_note:identity['pageNote']=page_note
         return hashlib.sha256(json.dumps(identity,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest()
 
@@ -406,6 +409,8 @@ class PickerApp:
         message=view['message']
         if not view['active'] and view['phase'] in {'unknown','native-processing'} and SendFeedback._native_accepted(view['result']):
             message='已投递，结果待确认。点「在 ZCode 查看」。'
+        if view['plan']:
+            message=view['plan']+'。'+message
         self.send_detail.set(_two_line_summary(message,self.ui_font,self.palette_width-self._dip(24)))
         finished=view.get('completedAt') or ''
         self.send_time.set(f'{view["elapsed"]} 秒' if view['active'] else finished[11:19])
@@ -819,7 +824,7 @@ class PickerApp:
         except Exception as error:self.status.set(self._safe_text(error,160));return
         w=tk.Toplevel(self.root);self.editor_window=w;w.title('页面说明');w.resizable(False,False);w.transient(self.root);w.attributes('-topmost',True)
         body=ttk.Frame(w,padding=12);body.pack(fill='both',expand=True);body.columnconfigure(0,weight=1)
-        hint=ttk.Label(body,text='补充本页的用途、使用条件和注意事项，操作仍以本次任务为准。说明独立保存，清空控件时仍会保留。',foreground='#526780',wraplength=400,justify='left');hint.grid(row=0,column=0,sticky='ew',pady=(0,7))
+        hint=ttk.Label(body,text='可补充用途和使用条件。要指定学到哪一步，可单列一行「验收范围：定位、动作、接口」。只查定位时写「验收范围：定位」。',foreground='#526780',wraplength=400,justify='left');hint.grid(row=0,column=0,sticky='ew',pady=(0,7))
         ttk.Label(body,text=self._safe_text(safe_url(page['url']),300),foreground='#526780',wraplength=400).grid(row=1,column=0,sticky='ew',pady=(0,7))
         field=tk.Text(body,height=8,width=44,wrap='word',font=self.ui_font,undo=True,relief='solid',borderwidth=1);field.insert('1.0',initial);field.grid(row=2,column=0,sticky='ew')
         error=tk.StringVar();error_label=ttk.Label(body,textvariable=error,foreground='#b42318',wraplength=400);error_label.grid(row=3,column=0,sticky='ew',pady=(5,0))

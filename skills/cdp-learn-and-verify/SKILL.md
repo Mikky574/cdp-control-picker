@@ -5,7 +5,7 @@ description: 从已标注结果页验证一个代表性前端步骤，按需关�
 
 # 网页探索与按需验收
 
-`light-explore-v1` 默认只按交接的 `learning.explorationSkillRef` 进入[原生 CDP 轻探索](../cdp-light-explore/SKILL.md)。初次探索用 `cdp.endpoint` 和 `cdp.targetId` 连接用户选中的页签，按本轮目标查看一处当前页面证据，给出候选或缺口即停。后续验证范围由任务决定。
+`light-explore-v2` 和旧 `light-explore-v1` 按交接的 `learning.explorationSkillRef` 进入原生 CDP 轻探索。新包采用 `plan-and-run`，按 `taskIntent.aspects` 用一份计划表组织所选页签的相关控件，在同一轮推进。[原生 CDP 轻探索](../cdp-light-explore/SKILL.md)
 
 下面的结构化步骤保留给 `frontend-then-backend-v1`、`frontend-then-backend-v2` 和明确要求做可复现验收的任务。
 

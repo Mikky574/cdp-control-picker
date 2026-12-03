@@ -14,7 +14,8 @@ import re
 import time
 import uuid
 
-from workspace import (LIGHT_EXPLORATION_PLAN, WorkspaceError, atomic_write, light_exploration_prompt,
+from workspace import (LEARNING_ASPECTS, LIGHT_EXPLORATION_PLAN, LIGHT_EXPLORATION_PLANS,
+                       PLAN_AND_RUN, VISIBLE_PLAN_FORMAT, WorkspaceError, atomic_write, light_exploration_prompt,
                        page_identity, page_note_for_bundle, safe_url, sanitize_text)
 from cdp_client import validate_endpoint
 from zcode_runner import resolve_command
@@ -168,14 +169,39 @@ def _visible_controls_summary(payload, limit=3500, *, include_annotations=True):
     return ('\n'.join(lines) + '\n' + footer)[:limit]
 
 
-_COMPACT_LEARNING_PLANS = ('frontend-then-backend-v2', LIGHT_EXPLORATION_PLAN)
+_COMPACT_LEARNING_PLANS = ('frontend-then-backend-v2', *LIGHT_EXPLORATION_PLANS)
 
 
-def _compact_learning_prompt(count, reference, plan=None):
-    if plan == LIGHT_EXPLORATION_PLAN:
-        return light_exploration_prompt(reference, count)
+def _compact_learning_prompt(count, reference, plan=None, execution_mode=None, plan_format=None):
+    if plan in LIGHT_EXPLORATION_PLANS:
+        return light_exploration_prompt(reference, count, execution_mode, plan_format)
     return (f'打开“{reference}”，从 {count} 项标注选一项。'
             '用 cdp-browser-runtime 的 preflight，未加载时按引用读一次。')
+
+
+def _has_visible_plan(text):
+    heading = re.search(r'^\s{0,3}#{1,6}\s+执行计划[ \t]*$', text, re.M)
+    if not heading or len(re.findall(r'^[ \t]{0,3}(?:```|~~~)', text[:heading.start()], re.M)) % 2:
+        return False
+    def cells(line):
+        return [cell.strip() for cell in line.strip().strip('|').split('|')]
+
+    section = re.split(r'^[ \t]{0,3}(?:#{1,6}[ \t]+|```|~~~)', text[heading.end():], maxsplit=1, flags=re.M)[0]
+    lines = section.splitlines()
+    header = next((index for index, line in enumerate(lines)
+                   if cells(line) == ['步骤', '动作组', '完成条件', '状态']), None)
+    if header is None or len(lines) < header + 3:
+        return False
+    divider = cells(lines[header + 1])
+    if len(divider) != 4 or not all(re.fullmatch(r':?-{3,}:?', cell) for cell in divider):
+        return False
+    for line in lines[header + 2:]:
+        row = cells(line)
+        if len(row) != 4 or not all(row):
+            break
+        if row[3].strip('*` ') in {'待执行', '进行中'}:
+            return True
+    return False
 
 
 class _HandoffFiles:
@@ -230,11 +256,27 @@ class _HandoffFiles:
                     or type(task_intent.get('contractVersion')) is not int
                     or task_intent['contractVersion'] != 1):
                 raise HandoffError('页面任务意图或约定版本无效，请重新导出。')
+            plan = task_intent.get('learningPlan')
             if 'actionPolicy' in task_intent and task_intent['actionPolicy'] != 'infer-from-purpose':
                 raise HandoffError('页面动作策略无效，请重新导出；未降级为旧策略。')
-            if 'learningPlan' in task_intent and task_intent['learningPlan'] not in (
+            if 'learningPlan' in task_intent and plan not in (
                     'frontend-then-backend-v1', *_COMPACT_LEARNING_PLANS):
                 raise HandoffError('页面学习流程无效，请重新导出；未降级为旧流程。')
+            if 'executionMode' in task_intent and task_intent['executionMode'] != PLAN_AND_RUN:
+                raise HandoffError('页面学习执行方式无效，请重新导出。')
+            if 'planFormat' in task_intent and (task_intent['planFormat'] != VISIBLE_PLAN_FORMAT
+                    or task_intent.get('mode') != 'learn-and-verify'
+                    or plan not in LIGHT_EXPLORATION_PLANS
+                    or task_intent.get('executionMode') != PLAN_AND_RUN):
+                raise HandoffError('页面执行计划回执约定无效，请重新导出。')
+            if plan == LIGHT_EXPLORATION_PLAN:
+                aspects = task_intent.get('aspects')
+                if (task_intent['mode'] != 'learn-and-verify'
+                        or task_intent.get('executionMode') != PLAN_AND_RUN
+                        or not isinstance(aspects, list) or not aspects
+                        or aspects != list(LEARNING_ASPECTS[:len(aspects)])
+                        or task_intent.get('autoLinkStages') is not True):
+                    raise HandoffError('页面学习验收范围或自动串联设置无效，请重新导出。')
             intent = task_intent['mode']
             connection = payload.get('connection')
             if intent == 'learn-and-verify' and (
@@ -252,14 +294,25 @@ class _HandoffFiles:
                         raise ValueError
                 except ValueError as error:
                     raise HandoffError('学习验证任务的浏览器入口或页面范围无效，请重新导出。') from error
-                if task_intent.get('learningPlan') in _COMPACT_LEARNING_PLANS:
+                if plan in _COMPACT_LEARNING_PLANS:
                     learning = payload.get('learning')
                     compact_path = self._inside(path.with_name('learning-input.json'))
                     if (not isinstance(learning, dict) or learning.get('inputVersion') != 2
                             or learning.get('inputRef') != 'learning-input.json'
                             or not compact_path.is_file() or compact_path.parent != path.parent):
                         raise HandoffError('缺少本次学习的精简输入，请重新导出页面任务。')
-                if task_intent.get('learningPlan') == LIGHT_EXPLORATION_PLAN:
+                if plan in LIGHT_EXPLORATION_PLANS:
+                    try:
+                        compact_intent = json.loads(compact_path.read_text(encoding='utf-8'))['taskIntent']
+                        keys = ('mode', 'learningPlan', 'executionMode')
+                        if (not isinstance(compact_intent, dict)
+                                or any(compact_intent.get(key) != task_intent.get(key) for key in keys)):
+                            raise ValueError
+                        if plan == LIGHT_EXPLORATION_PLAN and (compact_intent.get('aspects') != aspects
+                                or compact_intent.get('autoLinkStages') is not True):
+                            raise ValueError
+                    except (OSError, ValueError, TypeError, KeyError):
+                        raise HandoffError('精简输入与页面包的学习流程或验收范围不一致，请重新导出。') from None
                     _ordered_captures(payload)
             identity['taskIntent'] = task_intent
             identity['connection'] = ({key: connection.get(key) for key in
@@ -320,7 +373,7 @@ class _HandoffFiles:
                 'submissionAttempted', 'indexRegistered', 'conversationTitle',
                 'responseSummary', 'message', 'error', 'handoffIntent', 'actionPolicy',
                 'transport', 'nativeAccepted', 'nativeCompleted', 'uiOpened', 'nativeWorkspace',
-                'nativeTerminal', 'nativeOutcome', 'modelSelection')
+                'nativeTerminal', 'nativeOutcome', 'modelSelection', 'planStatus')
         result = {}
         for key in keys:
             value = state.get(key)
@@ -528,10 +581,18 @@ class ZCodeHandoff(_HandoffFiles):
 
     def _native_summary(self, session_id, prompt):
         """Read the public reply to the exact handoff prompt across native pages."""
+        return self._native_reply(session_id, prompt)[0]
+
+    def _native_reply(self, session_id, prompt, *, inspect_plan=False, running=False):
         cursor = None
         seen_cursors = set()
         collecting = False
         last_reply = ''
+        earlier_plan = latest_is_plan = False
+
+        def result():
+            return sanitize_text(' '.join(last_reply.split()), 500), earlier_plan or (running and latest_is_plan)
+
         for _ in range(self.NATIVE_SUMMARY_PAGE_LIMIT):
             reply = (self.bridge.read_session(session_id) if cursor is None
                      else self.bridge.read_session(session_id, cursor=cursor))
@@ -540,31 +601,35 @@ class ZCodeHandoff(_HandoffFiles):
                     or reply['session'].get('sessionId') != session_id
                     or not isinstance(reply.get('messages'), list)
                     or (cursor is not None and not reply['messages'])):
-                return ''
+                return '', False
             for message in reply['messages']:
                 if not _public_node(message):
                     continue
                 role, text = message.get('role'), message.get('text')
                 if role == 'user':
                     if collecting:
-                        return sanitize_text(' '.join(last_reply.split()), 500)
+                        return result()
                     collecting = text == prompt
                 elif collecting and role == 'assistant' and isinstance(text, str) and text.strip():
                     last_reply = text
+                    if inspect_plan:
+                        earlier_plan |= latest_is_plan
+                        latest_is_plan = _has_visible_plan(text)
             next_cursor = reply.get('nextCursor')
-            if next_cursor is None:
-                return sanitize_text(' '.join(last_reply.split()), 500)
+            if next_cursor is None or running:
+                return result()
             if not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor in seen_cursors:
-                return ''
+                return '', False
             seen_cursors.add(next_cursor)
             cursor = next_cursor
-        return ''  # More pages remain, so an observed progress reply may not be final.
+        return '', False  # More pages remain, so progress may not be the final reply.
 
     def _native_event(self, callback, state, message):
         self._notify(callback, 'native-processing', message,
                      transport='desktop-native-bridge', nativeAccepted=True,
                      sessionId=state['sessionId'], uiOpened=state.get('uiOpened') is True,
-                     conversationTitle=state['conversationTitle'], requestId=state['requestId'])
+                     conversationTitle=state['conversationTitle'], requestId=state['requestId'],
+                     **({'planStatus': state['planStatus']} if 'planStatus' in state else {}))
 
     def _send_native(self, bundle, callback):
         with workspace_lock(self.journal / '.send.lock'):
@@ -592,10 +657,13 @@ class ZCodeHandoff(_HandoffFiles):
                 atomic_write(context, f'# 本页控件上下文\n\n完整读取 `{bundle_path}`，'
                              f'理解本页 {payload["captureCount"]} 个已标注控件的位置与用途。\n\n'
                              '本次只简短确认收到并等待用户，不自动生成技能或脚本，不操作网页。\n')
-            plan = (payload.get('taskIntent') or {}).get('learningPlan')
+            task_intent = payload.get('taskIntent') or {}
+            plan = task_intent.get('learningPlan')
+            plan_format = task_intent.get('planFormat')
             compact = intent == 'learn-and-verify' and plan in _COMPACT_LEARNING_PLANS
             if compact:
-                prompt = _compact_learning_prompt(payload['captureCount'], bundle_path.with_name('learning-input.json'), plan)
+                prompt = _compact_learning_prompt(payload['captureCount'], bundle_path.with_name('learning-input.json'),
+                                                  plan, task_intent.get('executionMode'), plan_format)
             elif intent == 'learn-and-verify':
                 prompt = (f'请学习并验证本页 {payload["captureCount"]} 个已标注控件。'
                           f'读取绝对路径“{context}”及其中指定的技能，连接已有Chrome，'
@@ -607,7 +675,7 @@ class ZCodeHandoff(_HandoffFiles):
                           f'读取绝对路径“{context}”，简短确认收到后等待我补充。')
             if len(prompt) > 3100:
                 raise HandoffError('上下文路径过长，无法形成可辨认的有界首条消息，请使用较短的资料目录。')
-            if not compact or plan != LIGHT_EXPLORATION_PLAN:
+            if not compact or plan not in LIGHT_EXPLORATION_PLANS:
                 prompt += '\n\n' + _visible_controls_summary(payload, 3500 - len(prompt) - 2,
                                                               include_annotations=not compact)
             state = {'schemaVersion': 1, 'requestId': request_id, 'bundleId': payload['bundleId'],
@@ -618,6 +686,8 @@ class ZCodeHandoff(_HandoffFiles):
                      'contextPath': str(context), 'handoffIntent': intent, 'mode': self.mode,
                      'transport': 'desktop-native-bridge', 'journalPath': str(directory),
                      'message': '正在连接当前ZCode桌面。'}
+            if plan_format == VISIBLE_PLAN_FORMAT:
+                state['planStatus'] = 'pending'
             if self.model_selection is not None:
                 state['modelSelection'] = self.model_selection
             if 'actionPolicy' in (payload.get('taskIntent') or {}):
@@ -686,9 +756,12 @@ class ZCodeHandoff(_HandoffFiles):
                                     'ZCode已接收消息，但未确认界面打开；请在ZCode查看原会话，不要重发。')
                 self._save(state_path, state)
                 self._native_event(callback, state, state['message'])
+                next_plan_check = time.monotonic()
                 while time.monotonic() < deadline:
                     remaining = deadline - time.monotonic()
-                    observed = self.bridge.wait_operation(operation, timeout_ms=max(0, min(10000, int(remaining * 1000))))
+                    pending_plan = state.get('planStatus') == 'pending'
+                    wait_ms = 2500 if pending_plan else 10000
+                    observed = self.bridge.wait_operation(operation, timeout_ms=max(0, min(wait_ms, int(remaining * 1000))))
                     rows = observed.get('operations') if isinstance(observed, dict) else None
                     if (not isinstance(observed, dict) or observed.get('status') not in {'completed', 'timed_out', 'cancelled', 'unknown'}
                             or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
@@ -704,24 +777,37 @@ class ZCodeHandoff(_HandoffFiles):
                     if outcome == 'completed':
                         state.update(nativeCompleted=True, nativeTerminal=True, nativeOutcome='completed')
                         try:
-                            state['responseSummary'] = self._native_summary(state['sessionId'], prompt)
+                            state['responseSummary'], plan_seen = self._native_reply(state['sessionId'], prompt,
+                                                                                   inspect_plan=pending_plan)
                         except DesktopBridgeError:
-                            state['responseSummary'] = ''
+                            state['responseSummary'], plan_seen = '', False
+                        if pending_plan:
+                            state['planStatus'] = 'observed' if plan_seen else 'unconfirmed'
                         state.update(status='completed' if state['uiOpened'] else 'failed',
                                      phase='completed' if state['uiOpened'] else 'ui-unavailable', finishedAt=_now(),
                                      message=('本轮已在ZCode完成，可在同一对话继续。' if state['uiOpened'] else
                                               'ZCode本轮已完成，但界面打开未确认；请查看原会话，不会重复发送。'))
                         self._save(state_path, state)
-                        self._save(directory / 'result.json', {key: state[key] for key in
-                                   ('sessionId', 'nativeCompleted', 'nativeOutcome', 'uiOpened', 'responseSummary')})
+                        receipt_keys = ('sessionId', 'nativeCompleted', 'nativeOutcome', 'uiOpened', 'responseSummary', 'planStatus')
+                        self._save(directory / 'result.json', {key: state[key] for key in receipt_keys if key in state})
                         return state
                     if outcome in {'failed', 'interrupted', 'cancelled'}:
+                        if pending_plan:
+                            state['planStatus'] = 'unconfirmed'
                         state.update(status='failed', phase='failed', nativeTerminal=True, nativeOutcome=outcome,
                                      finishedAt=_now(), message='ZCode原轮次失败或已中断；保留同一会话，不会重复发送。')
                         self._save(state_path, state)
                         return state
                     if outcome not in {'accepted', 'queued', 'running', 'needs_attention'}:
                         raise HandoffError('原生操作状态尚未确认；不会按空闲或历史消息推断成功。')
+                    if pending_plan and time.monotonic() >= next_plan_check:
+                        next_plan_check = time.monotonic() + 2.5
+                        try:
+                            _, plan_seen = self._native_reply(state['sessionId'], prompt, inspect_plan=True, running=True)
+                        except DesktopBridgeError:
+                            plan_seen = False
+                        if plan_seen:
+                            state['planStatus'] = 'observed'
                     state['message'] = ('ZCode正在等待授权或补充，请在已打开的原对话处理。'
                                         if outcome == 'needs_attention' else 'ZCode正在原对话处理本轮任务。')
                     state['nativeOutcome'] = outcome
@@ -789,10 +875,12 @@ class ZCodeHandoff(_HandoffFiles):
                              '本次只简短确认收到并等待用户后续要求；不要自动生成技能、脚本或计划，'
                              '不要操作网页、执行控件或读取旧的生成任务。\n')
             context_ref = context.relative_to(self.root).as_posix()
-            plan = (payload.get('taskIntent') or {}).get('learningPlan')
+            task_intent = payload.get('taskIntent') or {}
+            plan = task_intent.get('learningPlan')
             if intent == 'learn-and-verify' and plan in _COMPACT_LEARNING_PLANS:
                 compact_ref = bundle_path.with_name('learning-input.json').relative_to(self.root).as_posix()
-                prompt = _compact_learning_prompt(payload['captureCount'], compact_ref, plan)
+                prompt = _compact_learning_prompt(payload['captureCount'], compact_ref, plan,
+                                                  task_intent.get('executionMode'), task_intent.get('planFormat'))
             elif intent == 'learn-and-verify':
                 prompt = (f'请学习并验证本页 {payload["captureCount"]} 个已标注控件。'
                           f'读取工作区内的“{context_ref}”及其中指定的技能，连接已有 Chrome，'

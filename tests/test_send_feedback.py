@@ -90,6 +90,18 @@ class SendFeedbackTests(unittest.TestCase):
         self.assertEqual(restored.view()['phase'],'native-completed')
         self.assertFalse(restored.can_send(self.FIRST))
 
+    def test_plan_status_is_independent_from_native_completion_and_survives_receipt_reload(self):
+        self.model.begin(self.FIRST)
+        event = {'transport':'desktop-native-bridge', 'nativeAccepted':True,
+                 'sessionId':'sess_plan_fixture', 'uiOpened':True, 'planStatus':'pending'}
+        self.model.progress('native-processing', '已打开。', details=event)
+        self.assertEqual(self.model.view()['plan'], '正在核对执行计划')
+        self.model.complete({**event, 'status':'completed', 'nativeCompleted':True, 'planStatus':'unconfirmed'})
+        restored = SendFeedback(receipt_path=self.receipts)
+        restored.select(self.FIRST)
+        self.assertEqual(restored.view()['phase'], 'native-completed')
+        self.assertEqual(restored.view()['plan'], '执行计划未确认')
+
     def test_known_native_terminal_failure_is_distinct_from_unknown_and_still_blocks_replay(self):
         self.model.begin(self.FIRST)
         self.model.complete({'transport':'desktop-native-bridge','status':'failed','nativeAccepted':True,

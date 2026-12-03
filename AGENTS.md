@@ -19,7 +19,7 @@
 - 发送给 ZCode 后，任务必须出现在用户指定的可见对话中并能继续。后台 CLI 的独立会话、命令结束或产物存在不能替代该验收；核实实际接入能力，不虚构产品命令或界面行为。
 - 技能以本仓库 `skills/` 中的文件交付，不自动安装进 Agent 用户目录或修改默认模型。采集器准备工作区的 CDP Skill 副本和可信本机运行绑定；单轮轻量交接只引用该 Skill，由启动脚本读取绑定并交给运行器，不从任务资料选择要执行的程序。
 - 自由探索与独立服务按 `skills/cdp-service-delivery/SKILL.md` 衔接。探索证据留原包，用户明确要求收敛后才构建独立候选。成品含启动入口、依赖、HTTP 契约和调用 Skill，按绝对服务库 `services/<id>/<version>/` 登记。登记保留旧版本，无自动启动或全局技能安装。调用方从 `registry.json` 找成品入口。服务行为或页面出错时按证据回到探索，复测后发布新版本。
-- 新学习包默认使用light-explore-v1。learning-input.json只给本轮目标、精简控件索引、安全的原始起始地址、选中CDP端点与targetId及原生探索Skill。单控件最多留一个候选，定位按实时页面判断。起始地址含原业务查询和片段；无法完整保存时使用live-tab-only。固定验证的旧流程单独保留。只记录当前结论和新增的发现/修正/复测引用；字段是否必需及动作归属未经验证必须留未知。计划变化参与UI与后台去重，旧包不静默改语义。
+- 新学习包默认使用light-explore-v2。learning-input.json交接本轮目标、taskIntent.aspects验收范围、精简控件索引、安全的原始起始地址、选中CDP端点与targetId及原生探索Skill。页面说明可单列「验收范围」，缺省按用户的控件标注意图推断。autoLinkStages在同一轮串联所选阶段，按业务动作组关联前端结果、请求和身份依赖。单控件最多留一个候选，定位按实时页面判断。起始地址含原业务查询和片段；无法完整保存时使用live-tab-only。只记录当前结论和新增证据引用。计划及验收范围参与UI与后台去重；v1和固定验证的旧流程保留原语义。
 - 不提交 `.local/`、profile、captures、页面包、日志、模型认证、私钥、Cookie、token、EXE 或构建环境。示例使用虚构数据。
 - 默认“桌面接入”用随包“网页能力学习”扩展连接Extension Host，由App owner创建/发送/打开/等待原生会话并广播消息，不直写索引，不让独立CLI冒充GUI。首次sessions.write/sessions.fullAccess必须由用户在ZCode原生界面批准；不代点、不绕过。按能力检查，不按版本号白名单，不自动升级/降级；桥未就绪明确失败。
 - 扩展health返回稳定native workspace（ctx.extension.dataPath/workspace）。资料目录可独立放Documents，也可“使用 ZCode 学习空间”对齐；不同则prompt绝对引用context，不能把资料目录当项目cwd。资料内captures、包内learning、.handoffs与原生SID/operation关联，原生聊天存储仍由ZCode管理。推荐固定集中管理，移动程序、资料和原生项目分别处理，不复制数据库或改路径冒充迁移。

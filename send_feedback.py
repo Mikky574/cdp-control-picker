@@ -119,7 +119,7 @@ class SendFeedback:
             self.phase = str(phase or 'running')
             self.message = sanitize_text(message or 'ZCode 正在处理，请等待。', 240)
             if isinstance(details,dict) and self._native_accepted(details):
-                allowed=('transport','nativeAccepted','sessionId','uiOpened','conversationTitle','requestId','operationId','captureCount')
+                allowed=('transport','nativeAccepted','sessionId','uiOpened','conversationTitle','requestId','operationId','captureCount','planStatus')
                 self.result.update({key:details[key] for key in allowed if key in details})
             if self._native_accepted(self.result):
                 self.phase='native-processing'
@@ -166,7 +166,7 @@ class SendFeedback:
         self.completed_at = datetime.now().astimezone().isoformat(timespec='seconds')
         allowed = ('status', 'indexRegistered', 'sessionId', 'requestId', 'journalPath',
                    'conversationTitle', 'captureCount', 'duplicate', 'responseSummary', 'submissionAttempted',
-                   'transport','nativeAccepted','nativeCompleted','nativeTerminal','nativeOutcome','uiOpened','operationId')
+                   'transport','nativeAccepted','nativeCompleted','nativeTerminal','nativeOutcome','uiOpened','operationId','planStatus')
         self.result = {key: result[key] for key in allowed if key in result}
         if self._native_completed(result):
             self.phase='native-completed'
@@ -219,7 +219,12 @@ class SendFeedback:
         button = ('正在处理…' if self.active and self._native_accepted(self.result) else '正在发送…' if self.active else '已交给 ZCode' if current_phase in {'native-processing','native-completed','native-failed'} else '本页已发送' if current_phase in {'registered', 'duplicate'} else
                   '结果待确认' if current_phase == 'unknown' else '补登记对话' if current_phase == 'index_failed' else '发给 ZCode')
         message=self.message if self.active or phase!='native-processing' else '上次已投递到 ZCode；请查看原对话的当前进度，这份标注不会重复发送。'
+        plan = ''
+        if self._native_accepted(self.result):
+            plan = {'pending': '正在核对执行计划', 'observed': '已确认执行计划',
+                    'unconfirmed': '执行计划未确认'}.get(self.result.get('planStatus'), '')
         return {'phase': phase, 'title': title, 'message': message, 'elapsed': elapsed,
                 'active': self.active, 'blocked': blocked, 'buttonText': button,
+                'plan': plan,
                 'summary': sanitize_text(self.result.get('responseSummary') or '', 500),
                 'completedAt': self.completed_at, 'result': self.result}

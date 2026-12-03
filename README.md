@@ -2,9 +2,9 @@
 
 在自己已登录的 Chrome 里标注控件用途，交给 ZCode 在选中的页签做原生 CDP 探索。悬停时显示右键命中框，Alt+滚轮或 Alt+↑/↓ 选择内外层。控件每项一行，详情点“编辑”；发送状态持续保留。
 
-**当前候选为 v0.3.1-rc.11，App 内版本为 0.3.1。** 保留浏览器原始起始地址，刷新时跟随可确认的当前页签。[更新说明](docs/releases/v0.3.1-rc.11.md)
+**当前候选为 v0.3.1-rc.12，App 内版本为 0.3.1。** 新交接可以指定定位、动作和接口的验收范围，ZCode 在同一轮按计划推进。[更新说明](docs/releases/v0.3.1-rc.12.md)
 
-下载 [v0.3.1-rc.11 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.11)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)，历史可用资产见 [所有发布](https://github.com/Mikky574/cdp-control-picker/releases)。
+下载 [v0.3.1-rc.12 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.12)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)。
 
 ## 第一次怎样接入
 
@@ -41,7 +41,7 @@
 
 ## AI怎样理解控件
 
-新交接默认用 `light-explore-v1`。`start.url` 保留原问题、查询参数和片段；同源页面正常变化时，依据实际可见内容核对业务区域和对象。即使多个页签地址相同也按 `targetId` 连接。采集时的 selector 是线索，当前角色、名称、所在区域或业务键用于定位。每轮默认只读观察一次，返回候选、歧义或具体缺项。
+新交接默认用 `light-explore-v2`。可在页面说明单列一行「验收范围：定位、动作、接口」。没有范围声明时，从标注意图确定要验证的阶段。ZCode 先公开计划，再按动作组串联本轮验收。`start.url` 保留原问题、查询参数和片段，即使多个页签地址相同也按 `targetId` 连接。采集时的 selector 用作线索，定位以实时页面为准。
 
 历史 `frontend-then-backend-v1`、`frontend-then-backend-v2` 沿用原约定。明确需要可复现验收时，另按[结构化验收 Skill](skills/cdp-browser-runtime/SKILL.md)使用项目运行器，验收证据留在本地。`context-only` 和旧无意图任务只接收资料。
 
