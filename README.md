@@ -2,9 +2,9 @@
 
 在自己已登录的 Chrome 里标注控件用途，交给 ZCode 在选中的页签做原生 CDP 探索。悬停时显示右键命中框，Alt+滚轮或 Alt+↑/↓ 选择内外层。控件每项一行，详情点“编辑”；发送状态持续保留。
 
-**当前候选为 v0.3.1-rc.12，App 内版本为 0.3.1。** 新交接可以指定定位、动作和接口的验收范围，ZCode 在同一轮按计划推进。[更新说明](docs/releases/v0.3.1-rc.12.md)
+**当前候选为 v0.3.1-rc.13，App 内版本为 0.3.1。** 优化了 DeepSeek 探索与后端交付工作流、授权引导及多页签并行采集学习。[更新说明](docs/releases/v0.3.1-rc.13.md)
 
-下载 [v0.3.1-rc.12 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.12)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)。
+下载 [v0.3.1-rc.13 Windows x64 候选版](https://github.com/Mikky574/cdp-control-picker/releases/tag/v0.3.1-rc.13)。源码在 [Mikky574/cdp-control-picker](https://github.com/Mikky574/cdp-control-picker)。
 
 ## 第一次怎样接入
 

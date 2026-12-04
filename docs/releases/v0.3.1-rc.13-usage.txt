@@ -1,0 +1,8 @@
+CDP 控件采集器 v0.3.1-rc.13（Windows x64，App 0.3.1）
+
+1. 完整解压后打开 Deployment-Guide.html，或直接启动 CDP-Control-Picker.exe。
+2. 首次接入 ZCode：设置 → ZCode 桌面与模型 → 安装连接桥 → 在 ZCode 按 Ctrl+K 执行“重新加载扩展”一次 → 回来点“连接并授权”与“刷新模型”。
+3. 启动或复用专用 Chrome，刷新并选择目标页签，右键标注控件；在页面说明可填写业务目标或「验收范围：定位、动作、接口」。
+4. 点「交给 ZCode 学习」后，待 ZCode 接纳任务即可点「关闭」切去采集下一个页签，切回原页签仍可查看实时进度。
+
+BUILD-INFO.json 记录源码提交和 EXE 的 SHA-256。
