@@ -23,7 +23,7 @@ inputs = [path for path in tool.glob('*.py')] + [tool / 'page_picker.js', tool /
 inputs += [path for directory in ('assets', 'skills', 'zcode-extension') for path in (tool / directory).rglob('*') if path.is_file()]
 def source_digest(path):
     data = path.read_bytes()
-    if path.suffix.lower() in {'.py', '.js', '.cs', '.md', '.txt', '.json', '.svg'}:
+    if path.suffix.lower() in {'.py', '.js', '.mjs', '.cjs', '.ps1', '.cmd', '.cs', '.md', '.txt', '.json', '.svg', '.html'}:
         data = data.replace(b'\r\n', b'\n')
     return hashlib.sha256(data).hexdigest()
 source_files = {path.relative_to(tool).as_posix(): source_digest(path) for path in sorted(inputs)}

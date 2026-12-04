@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-TEXT = {'.py', '.js', '.cs', '.md', '.txt', '.json', '.svg'}
+TEXT = {'.py', '.js', '.mjs', '.cjs', '.ps1', '.cmd', '.cs', '.md', '.txt', '.json', '.svg', '.html'}
 
 
 def git(*args):
