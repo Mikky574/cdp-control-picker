@@ -93,7 +93,7 @@ class DesktopBridge:
             except (OSError, ValueError, TypeError):
                 continue
         if not candidates:
-            raise DesktopBridgeError("未发现ZCode桌面连接；请在当前ZCode启用采集器连接扩展，再连接。", code="not_connected")
+            raise DesktopBridgeError("未发现ZCode桌面连接；请先在当前ZCode按 Ctrl+K 打开命令中心执行“重新加载扩展”（或启用采集器连接扩展），再连接。", code="not_connected")
         return candidates
 
     def _call(self, item, method, params, request_id=None, *, timeout=None):

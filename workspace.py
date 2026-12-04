@@ -58,8 +58,9 @@ _SCOPE_LINE = re.compile(r'^\s*验收范围[：:]([^\n]*)', re.M)
 _SCOPE_NAMES = {'定位': 'locate', '动作': 'action', '接口': 'api'}
 _ACTION_INTENT = re.compile(r'点击|点开|打开|跳转|输入|翻页|分页|搜索|查询|下载|展开|切换|筛选|提交')
 _API_INTENT = re.compile(
-    r'抓包|(?:核对|验证|探索|分析|对照|获取|找出|查找|调用|观察|监听|复现|通过|使用).{0,12}(?:接口|后端|网络请求)'
-    r'|(?:接口|后端).{0,8}(?:取数|获取|读取|复现|返回(?:结果|数据)|需要.*身份)')
+    r'抓包|后台接口|后端接口|后端服务|稳定服务|\bAPI\b'
+    r'|(?:核对|验证|探索|分析|对照|获取|找出|查找|调用|观察|监听|复现|通过|使用).{0,12}(?:接口|后端|网络请求)'
+    r'|(?:接口|后端).{0,8}(?:取数|获取|读取|复现|返回(?:结果|数据)|需要.*身份)', re.I)
 _NEGATED_INTENT = re.compile(r'不要|不必|无需|禁止|暂不|不(?:做|需要|允许|验证|分析|调用|点击|用|涉及)')
 
 
@@ -78,9 +79,11 @@ def learning_task_intent(*, page_note='', annotations=()):
     """Version the learning workflow separately from legacy action semantics."""
     aspects = _declared_learning_aspects(page_note)
     if aspects is None:
-        clauses = [clause for annotation in annotations for field in ('name', 'description')
-                   for clause in re.split(r'[。！？；，;\n]', annotation.get(field) or '')
-                   if not _NEGATED_INTENT.search(clause)]
+        sources = [*(annotation.get(field) or '' for annotation in annotations for field in ('name', 'description')),
+                   page_note or '']
+        clauses = [clause for text in sources
+                   for clause in re.split(r'[。！？；，;\n]', text)
+                   if clause.strip() and not _NEGATED_INTENT.search(clause)]
         if any(_API_INTENT.search(clause) for clause in clauses):
             aspects = list(LEARNING_ASPECTS)
         elif any(_ACTION_INTENT.search(clause) for clause in clauses):
@@ -99,7 +102,7 @@ def light_exploration_prompt(reference, count, execution_mode=None, plan_format=
             if execution_mode == PLAN_AND_RUN else '只完成本轮目标。')
     if plan_format == VISIBLE_PLAN_FORMAT:
         goal = ('先单独发一条公开的「## 执行计划」消息，按 Skill 列表并标出待执行项。'
-                '发出计划后直接执行，做完一项接着做下一项，直到整轮完成。')
+                '发出计划后直接执行，不要停下来等待确认，做完一项接着做下一项，直到整轮完成。')
     return (f'{entry}，读取 learning.explorationSkillRef 指向的 Skill。'
             f'用原生 CDP 查看选中的实时页签。{goal}旧 selector 仅供参考。')
 

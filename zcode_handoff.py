@@ -632,6 +632,19 @@ class ZCodeHandoff(_HandoffFiles):
                      **({'planStatus': state['planStatus']} if 'planStatus' in state else {}))
 
     def _send_native(self, bundle, callback):
+        def record_failure(state_path, state, error):
+            if (isinstance(error, DesktopBridgeError) and error.definite_rejection
+                    and not state.get('nativeAccepted')):
+                state['submissionAttempted'] = False
+            attempted = state['submissionAttempted']
+            state.update(status='unknown' if attempted else 'failed',
+                         phase='unknown' if attempted else 'failed', finishedAt=_now(),
+                         error=sanitize_text(error, 1500),
+                         message=('原生投递或执行结果尚未确认，请查看原ZCode对话；不会重新发送。' if attempted else
+                                  '桌面连接尚未完成，消息未发送；请检查连接和原生授权后重试。'))
+            self._save(state_path, state)
+            return state
+
         with workspace_lock(self.journal / '.send.lock'):
             task, context, bundle_path, payload, fingerprint = self._bundle(
                 bundle, modelSelection=self.model_selection, discovery_path=self.discovery_path,
@@ -756,77 +769,73 @@ class ZCodeHandoff(_HandoffFiles):
                                     'ZCode已接收消息，但未确认界面打开；请在ZCode查看原会话，不要重发。')
                 self._save(state_path, state)
                 self._native_event(callback, state, state['message'])
-                next_plan_check = time.monotonic()
-                while time.monotonic() < deadline:
-                    remaining = deadline - time.monotonic()
-                    pending_plan = state.get('planStatus') == 'pending'
-                    wait_ms = 2500 if pending_plan else 10000
-                    observed = self.bridge.wait_operation(operation, timeout_ms=max(0, min(wait_ms, int(remaining * 1000))))
-                    rows = observed.get('operations') if isinstance(observed, dict) else None
-                    if (not isinstance(observed, dict) or observed.get('status') not in {'completed', 'timed_out', 'cancelled', 'unknown'}
-                            or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
-                            or not isinstance(rows[0].get('epoch'), str) or not rows[0]['epoch']
-                            or type(rows[0].get('revision')) is not int or rows[0]['revision'] < 0
-                            or not isinstance(rows[0].get('operation'), dict)
-                            or any(rows[0]['operation'].get(key) != operation[key] for key in ('sessionId', 'commandId'))
-                            or not isinstance(rows[0]['operation'].get('session'), dict)
-                            or any(rows[0]['operation']['session'].get(key) != session.get(key) for key in
-                                   ('kind', 'sessionId', 'sourceServerId', 'workspacePath', 'workspaceIdentity'))):
-                        raise HandoffError('观察结果不属于原生本轮操作，未确认结果。')
-                    outcome = rows[0].get('status')
-                    if outcome == 'completed':
-                        state.update(nativeCompleted=True, nativeTerminal=True, nativeOutcome='completed')
-                        try:
-                            state['responseSummary'], plan_seen = self._native_reply(state['sessionId'], prompt,
-                                                                                   inspect_plan=pending_plan)
-                        except DesktopBridgeError:
-                            state['responseSummary'], plan_seen = '', False
-                        if pending_plan:
-                            state['planStatus'] = 'observed' if plan_seen else 'unconfirmed'
-                        state.update(status='completed' if state['uiOpened'] else 'failed',
-                                     phase='completed' if state['uiOpened'] else 'ui-unavailable', finishedAt=_now(),
-                                     message=('本轮已在ZCode完成，可在同一对话继续。' if state['uiOpened'] else
-                                              'ZCode本轮已完成，但界面打开未确认；请查看原会话，不会重复发送。'))
-                        self._save(state_path, state)
-                        receipt_keys = ('sessionId', 'nativeCompleted', 'nativeOutcome', 'uiOpened', 'responseSummary', 'planStatus')
-                        self._save(directory / 'result.json', {key: state[key] for key in receipt_keys if key in state})
-                        return state
-                    if outcome in {'failed', 'interrupted', 'cancelled'}:
-                        if pending_plan:
-                            state['planStatus'] = 'unconfirmed'
-                        state.update(status='failed', phase='failed', nativeTerminal=True, nativeOutcome=outcome,
-                                     finishedAt=_now(), message='ZCode原轮次失败或已中断；保留同一会话，不会重复发送。')
-                        self._save(state_path, state)
-                        return state
-                    if outcome not in {'accepted', 'queued', 'running', 'needs_attention'}:
-                        raise HandoffError('原生操作状态尚未确认；不会按空闲或历史消息推断成功。')
-                    if pending_plan and time.monotonic() >= next_plan_check:
-                        next_plan_check = time.monotonic() + 2.5
-                        try:
-                            _, plan_seen = self._native_reply(state['sessionId'], prompt, inspect_plan=True, running=True)
-                        except DesktopBridgeError:
-                            plan_seen = False
-                        if plan_seen:
-                            state['planStatus'] = 'observed'
-                    state['message'] = ('ZCode正在等待授权或补充，请在已打开的原对话处理。'
-                                        if outcome == 'needs_attention' else 'ZCode正在原对话处理本轮任务。')
-                    state['nativeOutcome'] = outcome
-                    self._save(state_path, state)
-                    self._native_event(callback, state, state['message'])
-                    time.sleep(min(.05, max(0, deadline - time.monotonic())))
-                raise TimeoutError('native operation observation timed out')
             except Exception as error:
-                if (isinstance(error, DesktopBridgeError) and error.definite_rejection
-                        and not state.get('nativeAccepted')):
-                    state['submissionAttempted'] = False
-                attempted = state['submissionAttempted']
-                state.update(status='unknown' if attempted else 'failed',
-                             phase='unknown' if attempted else 'failed', finishedAt=_now(),
-                             error=sanitize_text(error, 1500),
-                             message=('原生投递或执行结果尚未确认，请查看原ZCode对话；不会重新发送。' if attempted else
-                                      '桌面连接尚未完成，消息未发送；请检查连接和原生授权后重试。'))
+                return record_failure(state_path, state, error)
+
+        # Native session is accepted and durably journaled; release the workspace
+        # lock so other pages can be handed off concurrently while we observe.
+        try:
+            next_plan_check = time.monotonic()
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                pending_plan = state.get('planStatus') == 'pending'
+                wait_ms = 2500 if pending_plan else 10000
+                observed = self.bridge.wait_operation(operation, timeout_ms=max(0, min(wait_ms, int(remaining * 1000))))
+                rows = observed.get('operations') if isinstance(observed, dict) else None
+                if (not isinstance(observed, dict) or observed.get('status') not in {'completed', 'timed_out', 'cancelled', 'unknown'}
+                        or not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                        or not isinstance(rows[0].get('epoch'), str) or not rows[0]['epoch']
+                        or type(rows[0].get('revision')) is not int or rows[0]['revision'] < 0
+                        or not isinstance(rows[0].get('operation'), dict)
+                        or any(rows[0]['operation'].get(key) != operation[key] for key in ('sessionId', 'commandId'))
+                        or not isinstance(rows[0]['operation'].get('session'), dict)
+                        or any(rows[0]['operation']['session'].get(key) != session.get(key) for key in
+                               ('kind', 'sessionId', 'sourceServerId', 'workspacePath', 'workspaceIdentity'))):
+                    raise HandoffError('观察结果不属于原生本轮操作，未确认结果。')
+                outcome = rows[0].get('status')
+                if outcome == 'completed':
+                    state.update(nativeCompleted=True, nativeTerminal=True, nativeOutcome='completed')
+                    try:
+                        state['responseSummary'], plan_seen = self._native_reply(state['sessionId'], prompt,
+                                                                               inspect_plan=pending_plan)
+                    except DesktopBridgeError:
+                        state['responseSummary'], plan_seen = '', False
+                    if pending_plan:
+                        state['planStatus'] = 'observed' if plan_seen else 'unconfirmed'
+                    state.update(status='completed' if state['uiOpened'] else 'failed',
+                                 phase='completed' if state['uiOpened'] else 'ui-unavailable', finishedAt=_now(),
+                                 message=('本轮已在ZCode完成，可在同一对话继续。' if state['uiOpened'] else
+                                          'ZCode本轮已完成，但界面打开未确认；请查看原会话，不会重复发送。'))
+                    self._save(state_path, state)
+                    receipt_keys = ('sessionId', 'nativeCompleted', 'nativeOutcome', 'uiOpened', 'responseSummary', 'planStatus')
+                    self._save(directory / 'result.json', {key: state[key] for key in receipt_keys if key in state})
+                    return state
+                if outcome in {'failed', 'interrupted', 'cancelled'}:
+                    if pending_plan:
+                        state['planStatus'] = 'unconfirmed'
+                    state.update(status='failed', phase='failed', nativeTerminal=True, nativeOutcome=outcome,
+                                 finishedAt=_now(), message='ZCode原轮次失败或已中断；保留同一会话，不会重复发送。')
+                    self._save(state_path, state)
+                    return state
+                if outcome not in {'accepted', 'queued', 'running', 'needs_attention'}:
+                    raise HandoffError('原生操作状态尚未确认；不会按空闲或历史消息推断成功。')
+                if pending_plan and time.monotonic() >= next_plan_check:
+                    next_plan_check = time.monotonic() + 2.5
+                    try:
+                        _, plan_seen = self._native_reply(state['sessionId'], prompt, inspect_plan=True, running=True)
+                    except DesktopBridgeError:
+                        plan_seen = False
+                    if plan_seen:
+                        state['planStatus'] = 'observed'
+                state['message'] = ('ZCode正在等待授权或补充，请在已打开的原对话处理。'
+                                    if outcome == 'needs_attention' else 'ZCode正在原对话处理本轮任务。')
+                state['nativeOutcome'] = outcome
                 self._save(state_path, state)
-                return state
+                self._native_event(callback, state, state['message'])
+                time.sleep(min(.05, max(0, deadline - time.monotonic())))
+            raise TimeoutError('native operation observation timed out')
+        except Exception as error:
+            return record_failure(state_path, state, error)
 
     def _send_legacy(self, bundle, on_event=None):
         with workspace_lock(self.journal / '.send.lock'):

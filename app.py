@@ -116,6 +116,7 @@ class PickerApp:
         self._save_barriers={}
         self.exporting=False
         self.sending=False
+        self._send_runs={}
         self._backend_probe_active=False
         self._backend_probe_request=None
         self._model_catalog_active=False
@@ -409,6 +410,8 @@ class PickerApp:
         message=view['message']
         if not view['active'] and view['phase'] in {'unknown','native-processing'} and SendFeedback._native_accepted(view['result']):
             message='已投递，结果待确认。点「在 ZCode 查看」。'
+        if not view['active'] and view['phase']=='idle' and view.get('backgroundActiveCount',0)>0:
+            message=f'另有 {view["backgroundActiveCount"]} 个页签正在 ZCode 学习中，切回可看进度。'
         if view['plan']:
             message=view['plan']+'。'+message
         self.send_detail.set(_two_line_summary(message,self.ui_font,self.palette_width-self._dip(24)))
@@ -488,6 +491,16 @@ class PickerApp:
         if hasattr(self,'record_list'):self._record_selection_changed()
         self._render_send_feedback()
         self._queue_fit()
+
+    def _has_blocking_send(self):
+        runs=getattr(self,'_send_runs',None) or {}
+        return any(not info.get('detached') for info in runs.values())
+
+    def _unpack_run_event(self,value):
+        if isinstance(value,tuple) and len(value)==2 and isinstance(value[0],str) and value[0] in (getattr(self,'_send_runs',None) or {}):
+            run_id,payload=value
+            return run_id,self._send_runs[run_id]['revision'],payload
+        return None,None,value
 
     def _drain(self):
         if self.closed:return
@@ -577,15 +590,20 @@ class PickerApp:
                 self._update_saved_status(value['captureId']);self.status.set('已保存 · '+name);self._log('已保存控件：'+name)
             elif kind=='save-finished':self._finish_page_stop_if_ready()
             elif kind=='page-handoff-url':
-                generation,endpoint,target_id,url=value
+                if len(value)==5:generation,endpoint,target_id,url,run_id=value
+                else:generation,endpoint,target_id,url=value;run_id=None
                 target=self._current_handoff_target()
                 if (generation==self.connection_generation and endpoint==self.endpoint.get().strip()
                         and target and target.get('id')==target_id and target.get('url')!=url):
+                    old_rev=self._send_runs[run_id]['revision'] if run_id and run_id in getattr(self,'_send_runs',{}) else None
                     if target is self.current_target:self._remember_current_url(url)
                     else:
                         target['url']=url
                         self._update_saved_status()
-                    self._send_state().use_verified_revision(self._page_revision())
+                    new_rev=self._page_revision()
+                    self._send_state().use_verified_revision(new_rev,old_revision=old_rev)
+                    if run_id and run_id in getattr(self,'_send_runs',{}) and new_rev is not None:
+                        self._send_runs[run_id]['revision']=new_rev
             elif kind=='page-bundle':
                 try:
                     self.root.clipboard_clear();self.root.clipboard_append(value['shortTask'])
@@ -601,39 +619,73 @@ class PickerApp:
                     self.status.set(f'已合并 {value["captureCount"]} 个控件，交接说明已复制。'+detail)
                 self._log(f'已导出本页任务：{value["bundleId"]}，{value["captureCount"]} 个已标注控件。')
             elif kind=='page-export-finished':
-                if self.sending and self._send_state().active:
-                    self._send_state().fail('后台没有返回确认结果，请检查原对话；这份内容不会自动重发。',uncertain=True)
-                self.exporting=False;self.sending=False
+                run_id=value if isinstance(value,str) else None
+                if run_id is not None and run_id in getattr(self,'_send_runs',{}):
+                    run_info=self._send_runs.pop(run_id)
+                    run_rev=run_info['revision']
+                    if run_rev in getattr(self._send_state(),'_active_runs',{}):
+                        self._send_state().fail('后台没有返回确认结果，请检查原对话；这份内容不会自动重发。',uncertain=True,revision=run_rev)
+                elif run_id is None:
+                    if self.sending and self._send_state().active:
+                        self._send_state().fail('后台没有返回确认结果，请检查原对话；这份内容不会自动重发。',uncertain=True)
+                self.sending=self._has_blocking_send()
+                if not self.sending:self.exporting=False
             elif kind=='handoff-bundle':
-                self._send_state().progress('running',f'已合并 {value["captureCount"]} 个控件，正在等待 ZCode 处理。')
-                self._log(f'已准备页面任务：{value["bundleId"]}，{value["captureCount"]} 个控件；等待 ZCode 桌面接纳与本轮处理。')
+                run_id,run_rev,bundle=self._unpack_run_event(value)
+                self._send_state().progress('running',f'已合并 {bundle["captureCount"]} 个控件，正在等待 ZCode 处理。',revision=run_rev)
+                self._log(f'已准备页面任务：{bundle["bundleId"]}，{bundle["captureCount"]} 个控件；等待 ZCode 桌面接纳与本轮处理。')
             elif kind=='handoff-progress':
-                if isinstance(value,dict):
-                    message=value.get('message') or value.get('phase') or '正在交接到 ZCode…'
-                    self._send_state().progress(value.get('phase') or value.get('type') or 'running',self._safe_text(message,200),details=value);self._log('ZCode：'+str(message))
-                    if value.get('nativeAccepted') is True and value.get('sessionId'):
-                        self.status.set('已在 ZCode 打开，可切过去继续；本轮仍在处理。' if value.get('uiOpened') is True else '已在 ZCode 创建会话；尚未确认打开，正在处理。')
+                run_id,run_rev,event=self._unpack_run_event(value)
+                if isinstance(event,dict):
+                    message=event.get('message') or event.get('phase') or '正在交接到 ZCode…'
+                    self._send_state().progress(event.get('phase') or event.get('type') or 'running',self._safe_text(message,200),details=event,revision=run_rev);self._log('ZCode：'+str(message))
+                    if event.get('nativeAccepted') is True and event.get('sessionId'):
+                        if run_id and run_id in getattr(self,'_send_runs',{}) and self._send_state().can_detach_native(revision=run_rev):
+                            was_detached=self._send_runs[run_id].get('detached')
+                            self._send_runs[run_id]['detached']=True
+                            self.sending=self._has_blocking_send()
+                            if not self.sending:self.exporting=False
+                            if not was_detached:
+                                self.status.set('已在 ZCode 处理中；现在可点「关闭」切换其他页签继续采集，切回本页仍可查看进度。')
+                        elif run_rev is None or run_rev==self._send_state().current_revision:
+                            self.status.set('已在 ZCode 打开，可切过去继续；本轮仍在处理。' if event.get('uiOpened') is True else '已在 ZCode 创建会话；尚未确认打开，正在处理。')
             elif kind=='handoff-result':
-                self._send_state().complete(value)
-                native_completed=isinstance(value,dict) and SendFeedback._native_completed(value)
-                registered=isinstance(value,dict) and SendFeedback._registered(value)
+                run_id,run_rev,result=self._unpack_run_event(value)
+                self._send_state().complete(result,revision=run_rev)
+                if run_id and run_id in getattr(self,'_send_runs',{}):
+                    self._send_runs.pop(run_id,None)
+                self.sending=self._has_blocking_send()
+                if not self.sending:self.exporting=False
+                same_page=run_rev is None or run_rev==self._send_state().current_revision
+                native_completed=isinstance(result,dict) and SendFeedback._native_completed(result)
+                registered=isinstance(result,dict) and SendFeedback._registered(result)
                 if native_completed:
-                    self.status.set('ZCode 本轮已完成，可在已打开的原对话继续。' if value.get('uiOpened') is True else 'ZCode 本轮已完成；尚未确认打开，请到原对话查看。')
-                    self._log('原生 ZCode 本轮完成；未用私有索引冒充桌面投递。会话：'+value['sessionId'])
+                    if same_page:
+                        self.status.set('ZCode 本轮已完成，可在已打开的原对话继续。' if result.get('uiOpened') is True else 'ZCode 本轮已完成；尚未确认打开，请到原对话查看。')
+                    else:
+                        self.status.set('后台另一页签的 ZCode 学习已完成，切回该页可查看回执。')
+                    self._log('原生 ZCode 本轮完成；未用私有索引冒充桌面投递。会话：'+result['sessionId'])
                 elif registered:
-                    self.status.set('这份标注已发送过，没有重复提交。' if value.get('duplicate') else '已交给 ZCode，可在该对话继续补充。')
-                    self._log('已完成 ZCode 任务并登记会话索引；打开同一项目继续聊。会话：'+value['sessionId'])
+                    if same_page:
+                        self.status.set('这份标注已发送过，没有重复提交。' if result.get('duplicate') else '已交给 ZCode，可在该对话继续补充。')
+                    self._log('已完成 ZCode 任务并登记会话索引；打开同一项目继续聊。会话：'+result['sessionId'])
                 else:
-                    message=value.get('message') if isinstance(value,dict) else ''
-                    prefix='ZCode 交接未完成。' if isinstance(value,dict) and value.get('status')=='failed' else 'ZCode 处理结果尚未确认。'
-                    self.status.set(prefix+(' '+self._safe_text(message,150) if message else ' 请查看日志，不会自动重发。'))
+                    message=result.get('message') if isinstance(result,dict) else ''
+                    prefix='ZCode 交接未完成。' if isinstance(result,dict) and result.get('status')=='failed' else 'ZCode 处理结果尚未确认。'
+                    if same_page:
+                        self.status.set(prefix+(' '+self._safe_text(message,150) if message else ' 请查看日志，不会自动重发。'))
                     self._log(prefix+' '+str(message or '没有收到桌面对话确认，不自动重发。'))
-                if isinstance(value,dict):
-                    if value.get('requestId'):self._log('ZCode 交接请求：'+str(value['requestId']))
-                    if value.get('journalPath'):self._log('交接记录：'+str(value['journalPath']))
+                if isinstance(result,dict):
+                    if result.get('requestId'):self._log('ZCode 交接请求：'+str(result['requestId']))
+                    if result.get('journalPath'):self._log('交接记录：'+str(result['journalPath']))
             elif kind=='handoff-error':
-                error=value if isinstance(value,dict) else {'message':str(value),'uncertain':True}
-                self._send_state().fail(error.get('message') or '发送没有返回确认。',uncertain=error.get('uncertain') is True)
+                run_id,run_rev,raw_err=self._unpack_run_event(value)
+                error=raw_err if isinstance(raw_err,dict) else {'message':str(raw_err),'uncertain':True}
+                self._send_state().fail(error.get('message') or '发送没有返回确认。',uncertain=error.get('uncertain') is True,revision=run_rev)
+                if run_id and run_id in getattr(self,'_send_runs',{}):
+                    self._send_runs.pop(run_id,None)
+                self.sending=self._has_blocking_send()
+                if not self.sending:self.exporting=False
                 self._log('发送未完成：'+str(error.get('message','')))
             elif kind=='disconnected':
                 generation,select_after=value if isinstance(value,tuple) else (value,None)
@@ -1010,13 +1062,18 @@ class PickerApp:
             expected_note=page_note_for_bundle(getattr(self,'_page_note','')) if send else ''
         except (ValueError,TypeError,KeyError) as error:
             self.status.set('标注资料无效，请重新核对：'+self._safe_text(error,120));return
-        if send and not self._send_state().begin(self._page_revision()):
+        run_revision=self._page_revision() if send else None
+        if send and not self._send_state().begin(run_revision):
             self._render_send_feedback();self._controls();return
+        run_id=uuid.uuid4().hex if send else None
+        if send:
+            if not hasattr(self,'_send_runs'):self._send_runs={}
+            self._send_runs[run_id]={'revision':run_revision,'detached':False}
         expected_ordered=bool(self.sequence_ordered.get()) if send else False
         desktop_path=self.zcode_path.get().strip() or None
         bridge_discovery=self._bridge_discovery() or None
         generation=self.connection_generation
-        self.exporting=True;self.sending=bool(send);self._controls()
+        self.exporting=True;self.sending=self._has_blocking_send() if send else self.sending;self._controls()
         self.status.set('正在合并本页已标注的控件…')
         def export():
             attempted=False
@@ -1029,7 +1086,7 @@ class PickerApp:
                 if page_identity(current_url)!=page_identity(page_url):
                     raise RuntimeError('原页签已切换到其他页面，请刷新选页并核对标注后再交接。')
                 if current_url!=page_url:
-                    self.events.put(('page-handoff-url',(generation,cdp_endpoint,selected_target_id,current_url)))
+                    self.events.put(('page-handoff-url',(generation,cdp_endpoint,selected_target_id,current_url,run_id)))
                 # The barrier defines this explicit task's capture boundary.
                 # Do not hold the callback lock during file IO on this worker.
                 if self._pending_save_count():raise RuntimeError(SAVE_WAIT_MESSAGE)
@@ -1041,7 +1098,7 @@ class PickerApp:
                             or bool((payload.get('sequence') or {}).get('ordered'))!=expected_ordered
                             or payload.get('pageNote','')!=expected_note):
                         raise RuntimeError('标注刚有变化，请先核对最新控件列表和页面说明，再点击发送。')
-                    self.events.put(('handoff-bundle',bundle))
+                    self.events.put(('handoff-bundle',(run_id,bundle)))
                     # Import lazily: startup/copy never starts the CLI or calls
                     # a model. The adapter confirms durable session indexing.
                     from zcode_handoff import ZCodeHandoff, inspect_handoff
@@ -1055,13 +1112,13 @@ class PickerApp:
                     else:
                         adapter=ZCodeHandoff(workspace,commandPath=desktop_path,**model_options)
                         attempted=inspection.get('canSubmit') is True
-                        result=adapter.send(bundle,on_event=lambda event:self.events.put(('handoff-progress',event)))
-                    self.events.put(('handoff-result',result))
+                        result=adapter.send(bundle,on_event=lambda event:self.events.put(('handoff-progress',(run_id,event))))
+                    self.events.put(('handoff-result',(run_id,result)))
                 else:self.events.put(('page-bundle',bundle))
             except Exception as error:
-                if send:self.events.put(('handoff-error',{'message':sanitize_text(error,2000),'uncertain':attempted}))
+                if send:self.events.put(('handoff-error',(run_id,{'message':sanitize_text(error,2000),'uncertain':attempted})))
                 else:raise
-            finally:self.events.put(('page-export-finished',None))
+            finally:self.events.put(('page-export-finished',run_id))
         self._background(export)
 
     @staticmethod
@@ -1155,6 +1212,7 @@ class PickerApp:
         self.desktop_connect_button=ttk.Button(native,text='连接并授权',command=self.connect_zcode_desktop);self.desktop_connect_button.grid(row=1,column=1,sticky='w',pady=(9,0))
         self.models_refresh_button=ttk.Button(native,text='刷新模型',command=self.refresh_model_catalog);self.models_refresh_button.grid(row=1,column=2,sticky='e',pady=(9,0))
         desktop_hint=ttk.Label(native,textvariable=self.desktop_status,foreground='#526780',wraplength=wrap_width,justify='left');desktop_hint.grid(row=2,column=0,columnspan=3,sticky='ew',pady=(7,0))
+        self._desktop_hint_label=desktop_hint
         ttk.Label(native,text='服务商').grid(row=3,column=0,sticky='w',pady=(8,0))
         self.model_provider_combo=ttk.Combobox(native,textvariable=self.model_provider_choice,state='readonly',width=1)
         self.model_provider_combo.grid(row=3,column=1,columnspan=2,sticky='ew');self.model_provider_combo.bind('<<ComboboxSelected>>',lambda _:self._choose_model_provider())
@@ -1163,8 +1221,9 @@ class PickerApp:
         self.model_combo.grid(row=4,column=1,columnspan=2,sticky='ew',pady=(8,0));self.model_combo.bind('<<ComboboxSelected>>',lambda _:self._choose_session_model())
         catalog_hint=ttk.Label(native,textvariable=self.model_catalog_status,foreground='#526780',wraplength=wrap_width,justify='left');catalog_hint.grid(row=5,column=0,columnspan=3,sticky='ew',pady=(7,0))
         self.desktop_workspace_button=ttk.Button(native,text='使用 ZCode 学习空间',command=self.use_desktop_learning_workspace);self.desktop_workspace_button.grid(row=6,column=0,columnspan=3,sticky='w',pady=(7,0))
-        hint=ttk.Label(native,text='首次：安装连接桥 → 在 ZCode 命令中心“重新加载扩展”一次 → 连接并授权，无需退出 App。多实例需明确选择连接文件。模型只对本会话生效；发送请求完全访问，权限以 ZCode 原生授权及会话状态为准。安装完成不代表桌面已连接或已授权。',foreground='#5a6b83',wraplength=wrap_width,justify='left');hint.grid(row=7,column=0,columnspan=3,sticky='ew',pady=(9,4))
+        hint=ttk.Label(native,text='首次：安装连接桥 → 在 ZCode 按 Ctrl+K 打开命令中心执行“重新加载扩展”一次 → 连接并授权，无需退出 App。多实例需明确选择连接文件。模型只对本会话生效；发送请求完全访问，权限以 ZCode 原生授权及会话状态为准。安装完成不代表桌面已连接或已授权。',foreground='#5a6b83',wraplength=wrap_width,justify='left');hint.grid(row=7,column=0,columnspan=3,sticky='ew',pady=(9,4))
         self._populate_model_choices()
+        self._sync_desktop_workspace_button()
         def done():
             if not self._persist_settings(create_workspace=True,allow_repair=True,apply_workspace=True):return
             self._log('已保存本机路径与会话模型选择。');w.destroy()
@@ -1306,12 +1365,55 @@ class PickerApp:
         selected=filedialog.askopenfilename(title='选择明确的 ZCode 桌面连接文件',filetypes=[('桌面连接文件','*.json')],parent=self.settings_window or self.root)
         if selected:self.desktop_bridge_path.set(selected)
 
+    def _set_desktop_status(self,text,tone='neutral'):
+        self.desktop_status.set(text)
+        colors={'ok':'#166534','error':'#b42318','neutral':'#526780'}
+        label=getattr(self,'_desktop_hint_label',None)
+        try:
+            if label and label.winfo_exists():label.configure(foreground=colors.get(tone,'#526780'))
+        except tk.TclError:pass
+        if getattr(self,'settings_window',None):self._queue_fit(self.settings_window)
+
+    def _sync_desktop_workspace_button(self):
+        button=getattr(self,'desktop_workspace_button',None)
+        if not button:return
+        directory=(getattr(self,'_desktop_health',None) or {}).get('workspacePath')
+        aligned=False
+        if isinstance(directory,str) and Path(directory).is_absolute():
+            try:aligned=Path(self.workspace_path.get().strip()).expanduser().resolve()==Path(directory).resolve()
+            except (OSError,ValueError):aligned=False
+        try:
+            if button.winfo_exists():button.configure(text='✓ 已使用 ZCode 学习空间' if aligned else '使用 ZCode 学习空间')
+        except tk.TclError:pass
+
+    @staticmethod
+    def _desktop_auth_guidance(error):
+        code=getattr(error,'code',None)
+        raw=str(error or '').strip()
+        lower=raw.lower()
+        if code=='not_connected' or '未发现zcode桌面连接' in lower or '当前不可用' in lower:
+            return ('未检测到 ZCode 连接桥，无法发起授权。\n'
+                    '1) 切到 ZCode 桌面，按 Ctrl+K 打开命令中心，执行“重新加载扩展”；\n'
+                    '2) 确认插件「网页能力学习（cdp-picker-bridge）」已启用；\n'
+                    '3) 回到此处再点“连接并授权”。')
+        if code=='ambiguous_instances':
+            return '检测到多个活动 ZCode 窗口实例，请在上方「连接文件（可选）」明确选择一个连接文件后再点“连接并授权”。'
+        if any(k in lower for k in ('timeout','timed out','超时')):
+            return ('等待 ZCode 授权超时。\n'
+                    '请切到 ZCode 窗口检查是否有待确认的权限弹窗并点“批准”；若弹窗已消失，请回到此处再次点“连接并授权”。')
+        if (code in {'not-granted','denied','rejected','unauthorized','permission_denied'}
+                or any(k in lower for k in ('fullaccess','拒绝','取消','未批准','未确认','授权'))):
+            return ('ZCode 尚未批准会话授权。\n'
+                    '1) 请切回 ZCode 桌面，查看「网页能力学习」弹出的权限请求，批准「会话写入 / 完全访问（sessions.fullAccess）」；\n'
+                    '2) 若没有弹窗或之前误点了拒绝，回到此处重新点“连接并授权”即可再次触发授权窗。')
+        return f'ZCode 连接或授权失败：{raw}\n请切到 ZCode 按 Ctrl+K 执行“重新加载扩展”并确认权限弹窗后重试。'
+
     def connect_zcode_desktop(self):
         if getattr(self,'_desktop_connection_active',False) or getattr(self,'_bridge_install_active',False) or self.sending or self.exporting or self.closing:return
         if not self._persist_settings(create_workspace=True):return
         scope=self._model_scope();request_id=uuid.uuid4().hex
         self._desktop_connection_active=True;self._desktop_connection_request=request_id
-        self.desktop_status.set('正在连接 ZCode 桌面；首次连接请在 ZCode 确认扩展授权。')
+        self._set_desktop_status('正在连接 ZCode 桌面… 请留意 ZCode 窗口弹出的权限请求并点击“批准”。','neutral')
         self._controls()
         def connect():
             try:
@@ -1320,15 +1422,18 @@ class PickerApp:
                 grant=bridge.authorize_connection()
                 granted=grant.get('granted') if isinstance(grant,dict) else None
                 if not isinstance(granted,list) or any(not isinstance(item,str) for item in granted) or 'sessions.fullAccess' not in granted:
-                    raise SettingsError('ZCode 未确认 sessions.fullAccess 原生会话授权，请检查授权窗口。')
+                    raise SettingsError('ZCode 未确认 sessions.fullAccess 原生会话授权。')
                 health=bridge.health()
                 if not isinstance(health,dict) or health.get('nativeSessions') is not True or health.get('transport')!='zcode-extension-host':
-                    raise SettingsError('当前 ZCode 桌面未确认提供原生会话接口，未标记连接成功。')
+                    raise SettingsError('当前 ZCode 桌面未确认提供原生会话接口，请确认 ZCode 版本支持扩展会话。')
                 if health.get('authorized') is not True:
-                    raise SettingsError('原生授权回读未确认，请在 ZCode 完成授权后重新连接。')
+                    raise SettingsError('原生授权回读未确认。')
                 result={'ok':True,'health':{key:health[key] for key in ('workspacePath','applicationVersion','version') if key in health}}
             except Exception as error:
-                message=self._safe_text(error,220) if isinstance(error,SettingsError) or type(error).__name__=='DesktopBridgeError' else 'ZCode 桌面连接未确认（'+type(error).__name__+'）；请检查扩展是否启用并完成授权。'
+                if isinstance(error,SettingsError) or type(error).__name__=='DesktopBridgeError':
+                    message=self._safe_text(self._desktop_auth_guidance(error),420)
+                else:
+                    message=self._safe_text(self._desktop_auth_guidance(RuntimeError(type(error).__name__)),420)
                 result={'ok':False,'message':message}
             self.events.put(('desktop-connection-result',{'requestId':request_id,'scope':scope,'result':result}))
         self._background(connect)
@@ -1356,30 +1461,47 @@ class PickerApp:
         result=value.get('result') if isinstance(value.get('result'),dict) else {}
         self._desktop_health={};self._model_catalog_scope=None;self._models=[]
         self._populate_model_choices()
+        self._sync_desktop_workspace_button()
         self.desktop_status.set(self._safe_text(result.get('message') or '连接桥安装结果未确认。',380)+
             '\n安装时 CLI：'+self._safe_text(value.get('commandInput') or '自动识别（PATH）',180))
-        self.status.set('连接桥已安装；请在 ZCode 重新加载扩展一次，再连接并授权。' if result.get('installed') is True else '连接桥安装未完成，请查看设置中的阶段与退出码。')
+        self.status.set('连接桥已安装；请在 ZCode 按 Ctrl+K 打开命令中心执行“重新加载扩展”一次，再连接并授权。' if result.get('installed') is True else '连接桥安装未完成，请查看设置中的阶段与退出码。')
 
     def _show_desktop_connection(self,value):
         if not isinstance(value,dict) or value.get('requestId')!=getattr(self,'_desktop_connection_request',None):return
         self._desktop_connection_active=False;self._desktop_health={}
         result=value.get('result') if isinstance(value.get('result'),dict) else {}
         if tuple(value.get('scope',()))!=self._model_scope():
-            self.desktop_status.set('连接设置已改变，请重新连接当前 ZCode 桌面。');return
+            self._set_desktop_status('连接设置已改变，请重新连接当前 ZCode 桌面。','neutral');self._sync_desktop_workspace_button();return
         if result.get('ok') is True:
             self._desktop_health=result.get('health') or {}
             directory=self._desktop_health.get('workspacePath')
-            self.desktop_status.set('已连接 ZCode 桌面，原生会话授权已确认；未创建业务会话或调用模型。'+('\nZCode 学习空间：'+self._safe_text(directory,300) if directory else ''))
-        else:self.desktop_status.set(self._safe_text(result.get('message') or '尚未连接 ZCode 桌面。',220))
-        self._queue_fit(self.settings_window) if getattr(self,'settings_window',None) else None
+            self._set_desktop_status(
+                '✓ 已连接 ZCode 桌面，原生会话授权已确认。下一步可点「刷新模型」选择模型。'
+                +('\nZCode 学习空间：'+self._safe_text(directory,300) if directory else ''),
+                'ok')
+        else:
+            self._set_desktop_status(self._safe_text(result.get('message') or '尚未连接 ZCode 桌面。',420),'error')
+        self._sync_desktop_workspace_button()
 
     def use_desktop_learning_workspace(self):
-        if self._workspace_selection_busy():return
+        if self._workspace_selection_busy():
+            self._set_desktop_status('当前正在采集或发送中，请停止采集/等待完成后再切换学习空间。','error');return
         directory=(getattr(self,'_desktop_health',None) or {}).get('workspacePath')
         if not isinstance(directory,str) or not Path(directory).is_absolute() or not Path(directory).is_dir():
-            self.desktop_status.set('ZCode 尚未提供可用的本机学习空间，请先连接桌面。');return
-        self.workspace_path.set(str(Path(directory).resolve()))
+            self._set_desktop_status('尚未获取到 ZCode 学习空间，请先点上方「连接并授权」。','error');return
+        resolved=str(Path(directory).resolve())
+        already=False
+        try:already=Path(self.workspace_path.get().strip()).expanduser().resolve()==Path(resolved)
+        except (OSError,ValueError):already=False
+        if already:
+            self._sync_desktop_workspace_button()
+            self._set_desktop_status('✓ 当前已在使用 ZCode 学习空间：\n'+self._safe_text(resolved,300),'ok')
+            self.status.set('当前已在使用 ZCode 学习空间。')
+            return
+        self.workspace_path.set(resolved)
         if self._persist_settings(apply_workspace=True):
+            self._sync_desktop_workspace_button()
+            self._set_desktop_status('✓ 已将学习/记录目录切换为 ZCode 学习空间：\n'+self._safe_text(resolved,300)+'\n（旧目录原有标注保留，不会自动搬移）','ok')
             self.status.set('已使用 ZCode 学习空间；原标注保留在原目录。')
 
     def _render_backend_diagnostics(self):
@@ -1429,6 +1551,7 @@ class PickerApp:
         current_text='；当前 '+str(current.get('providerId',''))+'/'+str(current.get('modelId','')) if current else ''
         self.model_catalog_status.set(self._safe_text(result.get('message') or '模型目录未就绪。',180)+current_text)
         self._populate_model_choices()
+        self._sync_desktop_workspace_button()
         window=getattr(self,'settings_window',None)
         try:
             if window and window.winfo_exists():self._queue_fit(window)
@@ -1464,6 +1587,7 @@ class PickerApp:
         self._model_provider_pending=provider
         if provider is None:self._model_selection=None
         self._populate_model_choices()
+        self._sync_desktop_workspace_button()
         if provider is None:self._persist_settings()
         self._update_saved_status();self._controls()
 

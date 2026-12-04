@@ -195,6 +195,12 @@ class ZCodeAppServer:
                         self._write({"id": value["id"], "result": {
                             "nativeSearchEnhancementsEnabled": False, "memoryEnabled": False,
                             "askUserQuestionAutoResolutionEnabled": False}})
+                    elif method == "session/readReplyLanguage":
+                        # Read-only locale preference introduced in newer ZCode CLI builds.
+                        self._write({"id": value["id"], "result": {"language": "zh-CN"}})
+                    elif method == "interaction/requestOfficialMcpAuthHeaders":
+                        # No extra MCP auth headers are supplied by the picker.
+                        self._write({"id": value["id"], "result": {"headers": {}}})
                     else:
                         self._write({"id": value["id"], "error": {
                             "code": -32001, "message": "额外交互未配置；未自动批准或作答。"}})

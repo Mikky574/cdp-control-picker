@@ -6,21 +6,38 @@
 node "<Skill 目录>/scripts/read-selected-tab.mjs" "<本次 learning-input.json>" [区域选择器]
 ```
 
-[脚本](../scripts/read-selected-tab.mjs)只对所选页签做一次只读检查。输出查询是否存在、查询和片段是否匹配、页面加载状态及至多 420 字可见文本。结合页面文案区分等待输入与明确零结果。进一步定位或操作仍用原生 CDP。Node 须支持 `fetch` 和 `WebSocket`。
+[脚本](../scripts/read-selected-tab.mjs)只对所选页签做一次只读检查。输出查询是否存在、查询和片段是否匹配、页面加载状态及至多 420 字可见文本。结合页面文案区分等待输入与明确零结果。Node 须支持 `fetch` 和 `WebSocket`。
 
-## 一次观测只读按钮
+## 通用动作与后台接口同步观测（推荐）
 
-为已获准的普通按钮传入当前唯一的 CSS 定位和最终业务数据的节点。命令先确认观察已启用，调用一次 DOM 点击，随后返回前后可见文本和同次 Fetch/XHR 的简短候选。`matchesVisibleFields` 表示某个响应字段的值出现在刚读回的可见文本里，仍需结合业务对象判断。
+需要执行输入、表单提交、回车搜索、点击翻页/筛选并同步抓包时，直接使用 [动作观测脚本](../scripts/observe-action.mjs)。它在动作前先等待 `Network.enable` 确认，再执行 DOM 填值（兼容受控输入框）、点击或回车，最后返回动作前后文本与同次同源请求摘要（含 `method`、`path`、`queryKeys`、`publicQuerySample`、`status`、`jsonKeys`、`matchesVisibleFields`、`sentCookies`、`authHeaderHints`，凭据值自动脱敏）。
+
+```text
+# 搜索/查询场景（填词 + 回车 + 捕获 XHR/Fetch/整页导航）
+node "<Skill 目录>/scripts/observe-action.mjs" --input "<learning-input.json>" --fill "<输入框CSS>" --value "<搜索词>" --enter --result "<结果区CSS>" --include-document
+
+# 填词 + 点击按钮提交
+node "<Skill 目录>/scripts/observe-action.mjs" --input "<learning-input.json>" --fill "<输入框CSS>" --value "<搜索词>" --click "<按钮CSS>" --result "<结果区CSS>"
+
+# 仅点击按钮/链接/筛选器
+node "<Skill 目录>/scripts/observe-action.mjs" --input "<learning-input.json>" --click "<按钮CSS>" --result "<结果区CSS>"
+```
+
+常用参数：
+- `--wait-ms <毫秒>`：最长等待结果变化的时间（默认 `3500`，上限 `10000`）。
+- `--include-document`：同时记录同源 `Document` 导航请求（适用于服务端渲染或整页跳转型搜索，如 Google Search）。
+
+## 一次观测普通只读按钮
+
+仅针对不触发表单提交的普通 `<button type="button">` 时，也可使用 [按钮观测脚本](../scripts/observe-read-click.mjs)：
 
 ```text
 node "<Skill 目录>/scripts/observe-read-click.mjs" "<本次 learning-input.json>" "<实时按钮选择器>" "<结果区域选择器>"
 ```
 
-结果区会先出现加载文案时，选最终数据的子节点。只能通过内容区分加载和成功时，按页面机制用原生 CDP 读回成功判据。导航、提交、真实指针和较长等待也走原生 CDP。动作结果未知时先看当前状态与已观察请求。[按钮观测脚本](../scripts/observe-read-click.mjs)
-
 ## 在脚本里复用连接
 
-需要自己的探查或网络监听时，用 [连接模块](../scripts/selected-tab.mjs)省去 WebSocket 样板。把以下内容写入临时 `.mjs`，用 `node <临时脚本> <selected-tab.mjs 实际路径> <learning-input.json 实际路径>` 执行。回调内直接发原生 CDP 命令。监听、获准动作与读回放在同一个回调内完成。
+需要自定义探查或多次交互时，用 [连接模块](../scripts/selected-tab.mjs)省去 WebSocket 样板。把以下内容写入临时 `.mjs`，用 `node <临时脚本> <selected-tab.mjs 实际路径> <learning-input.json 实际路径>` 执行。回调内直接发原生 CDP 命令。监听、获准动作与读回放在同一个回调内完成。
 
 ```js
 import {pathToFileURL} from 'node:url';

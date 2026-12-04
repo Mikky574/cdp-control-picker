@@ -258,6 +258,54 @@ class SendFeedbackTests(unittest.TestCase):
                          'sess_index_retry')
         self.assertTrue(self.model.begin(self.FIRST))
 
+    def test_detached_native_run_allows_switching_to_another_page_and_restores_live_progress_on_return(self):
+        self.assertTrue(self.model.begin(self.FIRST))
+        event_a = {'phase': 'native-processing', 'transport': 'desktop-native-bridge', 'nativeAccepted': True,
+                   'sessionId': 'sess_page_a', 'uiOpened': True, 'planStatus': 'observed'}
+        self.model.progress('native-processing', '页签 A 正在学习。', details=event_a, revision=self.FIRST)
+        self.assertTrue(self.model.can_detach_native(revision=self.FIRST))
+        self.assertFalse(self.model.has_blocking_active())
+
+        # Switch to Page B while Page A is still learning in ZCode.
+        self.model.select(self.CHANGED)
+        view_b = self.model.view()
+        self.assertFalse(view_b['active'])
+        self.assertFalse(view_b['blocked'])
+        self.assertEqual(view_b['phase'], 'idle')
+        self.assertEqual(view_b['backgroundActiveCount'], 1)
+        self.assertTrue(self.model.can_send(self.CHANGED))
+
+        # Start Page B concurrently!
+        self.clock.advance(5)
+        self.assertTrue(self.model.begin(self.CHANGED))
+        event_b = {'phase': 'native-processing', 'transport': 'desktop-native-bridge', 'nativeAccepted': True,
+                   'sessionId': 'sess_page_b', 'uiOpened': True, 'planStatus': 'pending'}
+        self.model.progress('native-processing', '页签 B 正在学习。', details=event_b, revision=self.CHANGED)
+        self.assertTrue(self.model.can_detach_native())
+
+        # Switch back to Page A -> shows Page A's live processing state and elapsed time!
+        self.clock.advance(7)
+        self.model.select(self.FIRST)
+        view_a = self.model.view()
+        self.assertTrue(view_a['active'])
+        self.assertEqual(view_a['phase'], 'native-processing')
+        self.assertEqual(view_a['title'], 'ZCode 正在处理')
+        self.assertEqual(view_a['elapsed'], 12)
+        self.assertEqual(view_a['result']['sessionId'], 'sess_page_a')
+
+        # Page A finishes while viewing Page B -> Page B stays active, Page A persists completion.
+        self.model.select(self.CHANGED)
+        self.model.complete({**event_a, 'status': 'completed', 'nativeCompleted': True, 'responseSummary': 'A 完成'},
+                            revision=self.FIRST)
+        self.assertTrue(self.model.view()['active'])
+        self.assertEqual(self.model.view()['result']['sessionId'], 'sess_page_b')
+
+        self.model.select(self.FIRST)
+        done_a = self.model.view()
+        self.assertFalse(done_a['active'])
+        self.assertEqual(done_a['phase'], 'native-completed')
+        self.assertEqual(done_a['summary'], 'A 完成')
+
 
 if __name__ == '__main__':
     unittest.main()

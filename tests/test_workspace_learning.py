@@ -75,6 +75,22 @@ class WorkspaceLearningTests(unittest.TestCase):
             with self.subTest(description=description):
                 self.assertEqual(learning_task_intent(annotations=({'description': description},))['aspects'], aspects)
 
+    def test_scope_inference_also_reads_page_note_for_backend_api_intent(self):
+        self.assertEqual(
+            learning_task_intent(
+                page_note='谷歌搜索：探索后台接口，最终实现后端稳定服务',
+                annotations=({'name': '搜索框', 'description': '输入关键词'},),
+            )['aspects'],
+            ['locate', 'action', 'api'],
+        )
+        self.assertEqual(
+            learning_task_intent(
+                page_note='只需核对元素，无需探索后台接口',
+                annotations=({'name': '标题', 'description': '展示标题'},),
+            )['aspects'],
+            ['locate'],
+        )
+
     def test_learning_uses_actual_endpoint_target_and_hashes_full_url_without_query_leak(self):
         bundle = self.export()
         payload = json.loads(Path(bundle['bundlePath']).read_text(encoding='utf-8'))
